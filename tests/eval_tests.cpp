@@ -96,6 +96,28 @@ TEST_CASE("test eval graph retention when not tracing") {
   CHECK(a.is_available());
 }
 
+TEST_CASE("test the eval back-pressure limit") {
+  // MLX_MAX_ACTIVE_TASKS is read once: 10 when unset, never under 1.
+  const char* v = std::getenv("MLX_MAX_ACTIVE_TASKS");
+  if (v == nullptr) {
+    CHECK_EQ(env::max_active_tasks(), 10);
+  } else {
+    CHECK_GE(env::max_active_tasks(), 1);
+  }
+  CHECK_EQ(kMaxActiveTasksEnvVersion, 1);
+
+  // More evals in flight than any limit: every value still arrives.
+  std::vector<array> outs;
+  auto x = ones({64, 64});
+  for (int i = 0; i < 64; ++i) {
+    x = add(x, array(1.0f));
+    async_eval(x);
+    outs.push_back(x);
+  }
+  eval(outs);
+  CHECK(array_equal(outs.back(), full({64, 64}, 65.0f)).item<bool>());
+}
+
 TEST_CASE("test the eval level order evaluates the same values") {
   if (std::getenv("MLX_EVAL_LEVEL_ORDER") != nullptr) {
     return;

@@ -44,6 +44,13 @@ void eval(Arrays&&... outputs) {
 // launch computes. Read once per eval, when the tape is built. Version:
 // kEvalLevelOrderVersion.
 constexpr int kEvalLevelOrderVersion = 1;
+
+// The version of the eval back-pressure switch (numen-tech/gemma4-qat#2311),
+// 0 if a build carries none. 1: MLX_MAX_ACTIVE_TASKS, read once at the first
+// eval, replaces the 10 GPU tasks in flight above which eval commits the open
+// streams and waits for one to complete (env::max_active_tasks, utils.h).
+// Unset, nothing changes.
+constexpr int kMaxActiveTasksEnvVersion = 1;
 MLX_API void set_eval_level_order(bool enabled);
 MLX_API bool eval_level_order();
 

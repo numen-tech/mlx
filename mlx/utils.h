@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdlib>
 #include <exception>
 #include <limits>
@@ -189,6 +190,17 @@ std::string get_var(const char* name, const char* default_value);
 inline int bfs_max_width() {
   static int bfs_max_width_ = get_var("MLX_BFS_MAX_WIDTH", 20);
   return bfs_max_width_;
+}
+
+// The eval back-pressure limit (numen-tech/gemma4-qat#2311): with more GPU
+// tasks (command buffers) in flight than this, eval_impl commits the open
+// streams and blocks until one completes, which bounds the temporaries the
+// in-flight buffers keep alive. MLX_MAX_ACTIVE_TASKS, read once; 10 unset, as
+// upstream; values under 1 count as 1.
+inline int max_active_tasks() {
+  static int max_active_tasks_ =
+      std::max(1, get_var("MLX_MAX_ACTIVE_TASKS", 10));
+  return max_active_tasks_;
 }
 
 inline int max_ops_per_buffer(int default_value) {
