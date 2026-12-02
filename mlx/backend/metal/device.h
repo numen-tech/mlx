@@ -3,6 +3,8 @@
 #pragma once
 
 #include <Metal/Metal.hpp>
+#include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <shared_mutex>
@@ -23,6 +25,164 @@ using MTLFCList =
 
 class Device;
 
+// A set of pointers in one open-addressing table over a list of its elements:
+// an insert allocates no node, clear() keeps the storage, and iteration is in
+// insertion order. For the encoder's dependency tracking, which fills and
+// clears several sets per operation.
+class PointerSet {
+ public:
+  // Adds p; true if it was not in the set.
+  bool insert(const void* p) {
+    if ((items_.size() + 1) * 2 > slots_.size()) {
+      rehash(slots_.empty() ? kMinSlots : slots_.size() * 2);
+    }
+    const size_t mask = slots_.size() - 1;
+    size_t i = home(p, mask);
+    while (slots_[i] != 0) {
+      if (items_[slots_[i] - 1] == p) {
+        return false;
+      }
+      i = (i + 1) & mask;
+    }
+    items_.push_back(p);
+    slots_[i] = static_cast<uint32_t>(items_.size());
+    return true;
+  }
+
+  void insert(const PointerSet& other) {
+    for (auto p : other.items_) {
+      insert(p);
+    }
+  }
+
+  bool contains(const void* p) const {
+    if (items_.empty()) {
+      return false;
+    }
+    const size_t mask = slots_.size() - 1;
+    for (size_t i = home(p, mask); slots_[i] != 0; i = (i + 1) & mask) {
+      if (items_[slots_[i] - 1] == p) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Removes p; true if it was in the set. The last element takes its place in
+  // the iteration order.
+  bool erase(const void* p) {
+    if (items_.empty()) {
+      return false;
+    }
+    const size_t mask = slots_.size() - 1;
+    size_t hole = home(p, mask);
+    while (slots_[hole] == 0 || items_[slots_[hole] - 1] != p) {
+      if (slots_[hole] == 0) {
+        return false;
+      }
+      hole = (hole + 1) & mask;
+    }
+    const uint32_t index = slots_[hole] - 1;
+    // Close the gap in the probe sequence: an entry moves back into the hole
+    // unless its home slot lies after the hole.
+    for (size_t j = (hole + 1) & mask; slots_[j] != 0; j = (j + 1) & mask) {
+      const size_t h = home(items_[slots_[j] - 1], mask);
+      if (((j - h) & mask) >= ((j - hole) & mask)) {
+        slots_[hole] = slots_[j];
+        hole = j;
+      }
+    }
+    slots_[hole] = 0;
+    const uint32_t last = static_cast<uint32_t>(items_.size() - 1);
+    if (index != last) {
+      const void* moved = items_[last];
+      items_[index] = moved;
+      size_t k = home(moved, mask);
+      while (slots_[k] != last + 1) {
+        k = (k + 1) & mask;
+      }
+      slots_[k] = index + 1;
+    }
+    items_.pop_back();
+    return true;
+  }
+
+  void clear() {
+    if (!items_.empty()) {
+      reset_slots();
+      items_.clear();
+    }
+  }
+
+  // The elements, leaving the set empty.
+  std::vector<const void*> release() {
+    std::vector<const void*> out;
+    if (!items_.empty()) {
+      reset_slots();
+      out.reserve(items_.size());
+      out.swap(items_);
+    }
+    return out;
+  }
+
+  void swap(PointerSet& other) {
+    slots_.swap(other.slots_);
+    items_.swap(other.items_);
+  }
+
+  size_t size() const {
+    return items_.size();
+  }
+  bool empty() const {
+    return items_.empty();
+  }
+  auto begin() const {
+    return items_.begin();
+  }
+  auto end() const {
+    return items_.end();
+  }
+
+ private:
+  static constexpr size_t kMinSlots = 16;
+
+  static size_t home(const void* p, size_t mask) {
+    return static_cast<size_t>(
+               (reinterpret_cast<uintptr_t>(p) * 0x9E3779B97F4A7C15ull) >> 32) &
+        mask;
+  }
+
+  // Zeroes the table, shrinking one that a past operation grew far beyond
+  // what the elements now in it need, so that clear() stays proportional to
+  // the recent size.
+  void reset_slots() {
+    size_t want = kMinSlots;
+    while (want < (items_.size() + 1) * 2) {
+      want *= 2;
+    }
+    if (slots_.size() > 4 * want) {
+      slots_.resize(want);
+    }
+    std::fill(slots_.begin(), slots_.end(), 0u);
+  }
+
+  void rehash(size_t n) {
+    slots_.assign(n, 0u);
+    const size_t mask = n - 1;
+    for (size_t index = 0; index < items_.size(); index++) {
+      size_t i = home(items_[index], mask);
+      while (slots_[i] != 0) {
+        i = (i + 1) & mask;
+      }
+      slots_[i] = static_cast<uint32_t>(index + 1);
+    }
+  }
+
+  // 0 for an empty slot, else 1 + the element's index in items_.
+  std::vector<uint32_t> slots_;
+  std::vector<const void*> items_;
+};
+
 class MLX_API CommandEncoder {
  public:
   CommandEncoder(Device& d, int index, ResidencySets& residency_sets);
@@ -37,8 +197,7 @@ class MLX_API CommandEncoder {
     }
     ~ConcurrentContext() {
       enc.concurrent_ = false;
-      enc.prev_outputs_.insert(
-          enc.concurrent_outputs_.begin(), enc.concurrent_outputs_.end());
+      enc.prev_outputs_.insert(enc.concurrent_outputs_);
       enc.concurrent_outputs_.clear();
     }
 
@@ -150,13 +309,13 @@ class MLX_API CommandEncoder {
   std::vector<array> temporaries_;
   // Buffers the current command buffer's completion handler releases.
   std::vector<std::shared_ptr<array::Data>> retained_;
-  std::unordered_set<MTL::Resource*> prev_inputs_;
-  std::unordered_set<MTL::Resource*> prev_outputs_;
-  std::unordered_set<MTL::Resource*> next_inputs_;
-  std::unordered_set<MTL::Resource*> next_outputs_;
-  std::unordered_set<MTL::Resource*> concurrent_outputs_;
-  std::unordered_set<const void*> all_inputs_;
-  std::unordered_set<const void*> all_outputs_;
+  PointerSet prev_inputs_;
+  PointerSet prev_outputs_;
+  PointerSet next_inputs_;
+  PointerSet next_outputs_;
+  PointerSet concurrent_outputs_;
+  PointerSet all_inputs_;
+  PointerSet all_outputs_;
 
   // A map of prior command encoder outputs to their corresponding fence.
   std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
