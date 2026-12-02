@@ -719,6 +719,9 @@ class Contiguous : public UnaryPrimitive {
   DEFINE_INPUT_OUTPUT_SHAPE()
 
   bool is_equivalent(const Primitive& other) const override;
+  bool allow_col_major() const {
+    return allow_col_major_;
+  }
 
  private:
   bool allow_col_major_;

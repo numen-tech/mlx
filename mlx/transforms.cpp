@@ -1,11 +1,15 @@
 // Copyright © 2023-2024 Apple Inc.
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <deque>
 #include <future>
 #include <numeric>
 #include <set>
 #include <sstream>
 #include <stack>
+#include <string_view>
+#include <typeindex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -23,6 +27,127 @@
 namespace mlx::core {
 
 static constexpr int MAX_ACTIVE_TASKS = 10;
+
+namespace {
+
+std::atomic<bool> eval_level_order_{false};
+
+// MLX_EVAL_LEVEL_ORDER, when set, decides alone: -1 unset, else 0 or 1.
+int eval_level_order_env() {
+  static const int value = []() {
+    const char* v = std::getenv("MLX_EVAL_LEVEL_ORDER");
+    return v == nullptr ? -1 : static_cast<int>(std::string_view(v) == "1");
+  }();
+  return value;
+}
+
+// eval_impl's bookkeeping for an array that is not on the tape yet: the
+// consumers still to come and, for the level order, the highest level among
+// the consumers seen so far.
+struct Pending {
+  int degree{0};
+  int level{0};
+};
+
+bool is_one_of(
+    const Primitive& p,
+    const std::unordered_set<std::type_index>& types) {
+  return types.find(std::type_index(typeid(p))) != types.end();
+}
+
+// Whether contiguous() copies its input, as far as can be told before the
+// input is evaluated. The walk goes up the input's chain of buffer-sharing
+// primitives: one that restrides or cuts the buffer (a transpose that
+// reorders axes longer than 1, a slice that leaves more of the buffer unused
+// than Contiguous::eval_gpu's slack, a broadcast) means a copy; the fresh
+// output of a launching primitive means none; an array that is evaluated
+// already (a weight, an earlier eval's result) is put to
+// Contiguous::eval_gpu's own test.
+bool contiguous_copies(const array& out) {
+  static const std::unordered_set<std::type_index> layout_keeping = {
+      typeid(Copy),      typeid(ExpandDims),   typeid(Flatten),
+      typeid(Reshape),   typeid(Squeeze),      typeid(StopGradient),
+      typeid(Unflatten),
+  };
+  static const std::unordered_set<std::type_index> restriding = {
+      typeid(AsStrided), typeid(Broadcast), typeid(BroadcastAxes),
+      typeid(Split),     typeid(View),
+  };
+  // Contiguous::eval_gpu
+  constexpr size_t extra_bytes = 16384;
+  const array* in = &out.inputs()[0];
+  while (in->status() == array::Status::unscheduled) {
+    auto& p = in->primitive();
+    if (in->inputs().empty()) {
+      return false;
+    }
+    auto& up = in->inputs()[0];
+    if (typeid(p) == typeid(Transpose)) {
+      // The axes longer than 1 still in their order: the same layout.
+      int last = -1;
+      for (int ax : static_cast<const Transpose&>(p).state()) {
+        if (up.shape(ax) == 1) {
+          continue;
+        }
+        if (ax < last) {
+          return true;
+        }
+        last = ax;
+      }
+    } else if (typeid(p) == typeid(Slice)) {
+      if (up.nbytes() > in->nbytes() + extra_bytes) {
+        return true;
+      }
+    } else if (is_one_of(p, restriding)) {
+      return true;
+    } else if (!is_one_of(p, layout_keeping)) {
+      // A launching primitive: its output is row contiguous.
+      return false;
+    }
+    in = &up;
+  }
+  auto& c = static_cast<const Contiguous&>(out.primitive());
+  return !(in->buffer_size() <= out.nbytes() + extra_bytes &&
+           (in->flags().row_contiguous ||
+            (c.allow_col_major() && in->flags().col_contiguous)));
+}
+
+// True for an array whose evaluation encodes a kernel launch, as far as its
+// primitive tells before anything is evaluated: false for the primitives that
+// share their input's buffer and for work on the CPU; contiguous() by
+// contiguous_copies. A reshape that has to copy is taken for one that does
+// not. A wrong guess costs the level order some of its gain and nothing else.
+bool encodes_launch(const array& a) {
+  static const std::unordered_set<std::type_index> buffer_sharing = {
+      typeid(AsStrided),        typeid(Broadcast),   typeid(BroadcastAxes),
+      typeid(Copy),             typeid(CustomTransforms),
+      typeid(Depends),          typeid(ExpandDims),  typeid(Flatten),
+      typeid(NumberOfElements), typeid(Reshape),     typeid(Slice),
+      typeid(Split),            typeid(Squeeze),     typeid(StopGradient),
+      typeid(Transpose),        typeid(Unflatten),   typeid(View),
+  };
+  auto& p = a.primitive();
+  if (p.device() != Device::gpu || is_one_of(p, buffer_sharing)) {
+    return false;
+  }
+  if (typeid(p) == typeid(Contiguous)) {
+    return contiguous_copies(a);
+  }
+  return true;
+}
+
+} // namespace
+
+void set_eval_level_order(bool enabled) {
+  eval_level_order_.store(enabled, std::memory_order_relaxed);
+}
+
+bool eval_level_order() {
+  if (int env = eval_level_order_env(); env >= 0) {
+    return env == 1;
+  }
+  return eval_level_order_.load(std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -115,7 +240,7 @@ array eval_impl(std::vector<array> outputs, bool async) {
 
   {
     // Record the degree of each input
-    std::unordered_map<std::uintptr_t, int> cache;
+    std::unordered_map<std::uintptr_t, Pending> cache;
 
     std::stack<std::pair<std::reference_wrapper<array>, int>> dfs;
     dfs.emplace(synchronizer, 0);
@@ -163,14 +288,14 @@ array eval_impl(std::vector<array> outputs, bool async) {
         auto cache_it = cache.find(in.id());
         if (cache_it == cache.end()) {
           dfs.emplace(in, 0);
-          cache.insert({in.id(), 1});
+          cache.insert({in.id(), Pending{1, 0}});
           for (auto& s : in.siblings()) {
-            cache.insert({s.id(), 1});
+            cache.insert({s.id(), Pending{1, 0}});
           }
         } else {
-          cache_it->second++;
+          cache_it->second.degree++;
           for (auto& s : in.siblings()) {
-            cache[s.id()]++;
+            cache[s.id()].degree++;
           }
         }
         continue;
@@ -187,13 +312,35 @@ array eval_impl(std::vector<array> outputs, bool async) {
     int max_width = env::bfs_max_width();
     dfs = std::stack<std::pair<std::reference_wrapper<array>, int>>();
     tape.push_back(synchronizer);
+
+    // The level order (transforms.h): an array's level is the number of
+    // launching arrays on its longest path to the outputs, itself included.
+    // levels[k] is tape[k]'s; an array not on the tape yet keeps the highest
+    // level of the consumers seen so far beside its degree (it goes on the
+    // tape once all of them were); dfs_levels is the level of each array on
+    // the dfs stack.
+    const bool level_order = eval_level_order();
+    std::vector<int> levels;
+    std::vector<int> dfs_levels;
+    if (level_order) {
+      levels.push_back(0);
+    }
+
     for (int i = 0; !cache.empty() && (i < tape.size() || !dfs.empty());) {
       auto& a = (i >= tape.size()) ? dfs.top().first.get() : tape[i];
       int j = 0;
+      int a_level = 0;
       if (i >= tape.size()) {
         j = dfs.top().second;
         dfs.pop();
+        if (level_order) {
+          a_level = dfs_levels.back();
+          dfs_levels.pop_back();
+        }
       } else {
+        if (level_order) {
+          a_level = levels[i];
+        }
         i++;
       }
       for (; j < a.inputs().size(); ++j) {
@@ -206,27 +353,53 @@ array eval_impl(std::vector<array> outputs, bool async) {
         // and go down a level
         if ((tape.size() - i) >= max_width) {
           dfs.emplace(a, j);
+          if (level_order) {
+            dfs_levels.push_back(a_level);
+          }
           break;
         }
 
+        // Siblings are one launch: they share the degree and the level.
         auto it = cache.find(in.id());
-        it->second -= 1;
+        it->second.degree -= 1;
+        it->second.level = std::max(it->second.level, a_level);
 
-        if (it->second != 0) {
+        if (it->second.degree != 0) {
           for (auto& s : in.siblings()) {
-            cache[s.id()] -= 1;
+            auto& pending = cache[s.id()];
+            pending.degree -= 1;
+            pending.level = std::max(pending.level, a_level);
           }
           continue;
         }
 
         // Remove input and siblings from cache
+        int in_level = it->second.level;
         cache.erase(it);
         for (auto& s : in.siblings()) {
           cache.erase(s.id());
         }
 
         tape.push_back(in);
+        if (level_order) {
+          levels.push_back(in_level + encodes_launch(in));
+        }
       }
+    }
+
+    // An input is on the tape after every consumer and its level is not
+    // below theirs, so the stable sort keeps it after them.
+    if (level_order && !std::is_sorted(levels.begin(), levels.end())) {
+      std::vector<int> order(tape.size());
+      std::iota(order.begin(), order.end(), 0);
+      std::stable_sort(order.begin(), order.end(), [&levels](int x, int y) {
+        return levels[x] < levels[y];
+      });
+      std::deque<array> sorted;
+      for (int k : order) {
+        sorted.push_back(std::move(tape[k]));
+      }
+      tape.swap(sorted);
     }
   }
 
