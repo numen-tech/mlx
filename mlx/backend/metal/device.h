@@ -362,6 +362,15 @@ constexpr int kGatherImpliedBiasVersion = 1;
 //    (numen-tech/gemma4-qat#1973).
 constexpr int kQuantizedRowStrideVersion = 1;
 
+// Bumped when the one-pack gather_qmv route (quantized.cpp gather_qmv,
+// qmv_gather_p1_enabled) changes. A binding reads it to tell whether a core
+// carries the route.
+// 1: under set_qmv_gather_p1(true) (metal.h) or MLX_QMV_GATHER_P1=1, an fp
+//    gather_qmv whose K misses the fast kernel's alignment and whose output
+//    size is a multiple of 8 runs fp_gather_qmv_p1, bit-identical to
+//    fp_gather_qmv (numen-tech/gemma4-qat#2311).
+constexpr int kQmvGatherP1Version = 1;
+
 // Call before each host wait on GPU work.
 void count_host_wait();
 

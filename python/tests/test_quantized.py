@@ -4862,5 +4862,142 @@ class TestQuantized(mlx_tests.MLXTestCase):
             self.assertLess((y_q - y_hat).abs().max(), tol)
 
 
+    # The one-pack gather_qmv route (numen-tech/gemma4-qat#2311): under
+    # mx.metal._set_qmv_gather_p1(True) or MLX_QMV_GATHER_P1=1 an fp
+    # gather_qmv whose K misses the fast kernel's alignment and whose output
+    # size is a multiple of 8 runs fp_gather_qmv_p1, the same sums as
+    # fp_gather_qmv without the guarded loads of the last block. Every
+    # comparison is on bit patterns against the route off, and the kernel
+    # trace proves the route.
+
+    GATHER_P1_ENV = "MLX_QMV_GATHER_P1"
+
+    def gather_p1_run(self, on, fn):
+        # fn()'s result and gather kernel names with the process flag set to
+        # `on` and the variable out of the way.
+        saved = os.environ.pop(self.GATHER_P1_ENV, None)
+        mx.metal._set_qmv_gather_p1(on)
+        try:
+            y, names = self.traced(mx.gpu, fn)
+            return y, [n for n in names if "_gather_q" in n]
+        finally:
+            mx.metal._set_qmv_gather_p1(False)
+            if saved is not None:
+                os.environ[self.GATHER_P1_ENV] = saved
+
+    @staticmethod
+    def gather_p1_case(mode, dtype, E, N, K, B, M, seed, kind="normal"):
+        k1, k2, k3 = mx.random.split(mx.random.key(seed), 3)
+        w = mx.random.normal(shape=(E, N, K), key=k2).astype(dtype)
+        w_q, scales = mx.quantize(w, mode=mode)
+        x = mx.random.normal(shape=(B, M, K), key=k1) / K**0.5
+        if kind == "sparse":
+            # Mostly zeros, with signed zeros: the sums' zero signs must agree.
+            x = mx.where(mx.random.uniform(shape=x.shape, key=k3) < 0.8, -0.0, x)
+        elif kind == "large":
+            x = x * 1e3
+        x = x.astype(dtype)
+        rhs = mx.random.randint(0, E, shape=(B,), key=k3).astype(mx.uint32)
+        lhs = mx.arange(B, dtype=mx.uint32)
+        mx.eval(x, w_q, scales, lhs, rhs)
+
+        def fn():
+            return mx.gather_qmm(
+                x,
+                w_q,
+                scales,
+                lhs_indices=lhs,
+                rhs_indices=rhs,
+                transpose=True,
+                mode=mode,
+                stream=mx.gpu,
+            )
+
+        return fn
+
+    @staticmethod
+    def same_bits(a, b):
+        raw = {mx.float16: mx.uint16, mx.bfloat16: mx.uint16, mx.float32: mx.uint32}
+        t = raw[a.dtype]
+        return a.shape == b.shape and mx.array_equal(a.view(t), b.view(t)).item()
+
+    def test_qmv_gather_p1_bits(self):
+        if not mx.metal.is_available():
+            self.skipTest("the one-pack gather_qmv route is a Metal route")
+        # A block is 32 lanes of one pack: 256 values at 4 bits, 128 at 8. The
+        # fast kernel takes K % 512 == 0 (4 bits) and K % 256 == 0 (8 bits).
+        # K: under one block, a tail of one pack, of half a block, of all but
+        # one pack, whole blocks that miss the fast alignment, and wide stacks.
+        ks = {
+            "mxfp4": [32, 96, 256, 288, 384, 480, 768, 1056, 2304],
+            "nvfp4": [16, 48, 256, 272, 384, 496, 768, 1040, 2304],
+            "mxfp8": [32, 96, 128, 160, 192, 224, 384, 1056, 2176],
+        }
+        seed = 0
+        for mode, mode_ks in ks.items():
+            for K in mode_ks:
+                for dtype in (mx.bfloat16, mx.float16, mx.float32):
+                    for N, B, M in ((8, 1, 1), (24, 5, 1), (40, 3, 2), (64, 8, 1)):
+                        for kind in ("normal", "sparse", "large"):
+                            seed += 1
+                            with self.subTest(
+                                mode=mode, K=K, dtype=dtype, N=N, B=B, M=M, kind=kind
+                            ):
+                                fn = self.gather_p1_case(
+                                    mode, dtype, 4, N, K, B, M, seed, kind
+                                )
+                                y_off, k_off = self.gather_p1_run(False, fn)
+                                y_on, k_on = self.gather_p1_run(True, fn)
+                                self.assertEqual(len(k_off), 1)
+                                self.assertEqual(len(k_on), 1)
+                                self.assertIn(f"{mode}_gather_qmv_", k_off[0])
+                                self.assertNotIn("_p1_", k_off[0])
+                                self.assertNotIn("_fast_", k_off[0])
+                                self.assertIn(f"{mode}_gather_qmv_p1_", k_on[0])
+                                self.assertTrue(self.same_bits(y_on, y_off))
+
+    def test_qmv_gather_p1_route(self):
+        if not mx.metal.is_available():
+            self.skipTest("the one-pack gather_qmv route is a Metal route")
+
+        def kernels(on, *case):
+            return self.gather_p1_run(on, self.gather_p1_case(*case))[1]
+
+        # Taken: an fp mode, K off the fast alignment, N a multiple of 8.
+        taken = kernels(True, "nvfp4", mx.bfloat16, 4, 16, 768, 2, 1, 1)
+        self.assertEqual(len(taken), 1)
+        self.assertIn("_gather_qmv_p1_", taken[0])
+        # Not taken: the fast kernel's K (two packs per thread, other sums).
+        fast = kernels(True, "nvfp4", mx.bfloat16, 4, 16, 1024, 2, 1, 2)
+        self.assertEqual(len(fast), 1)
+        self.assertIn("_gather_qmv_fast_", fast[0])
+        # Not taken: an output size that is not whole tiles.
+        ragged = kernels(True, "nvfp4", mx.bfloat16, 4, 12, 768, 2, 1, 3)
+        self.assertEqual(len(ragged), 1)
+        self.assertNotIn("_p1_", ragged[0])
+        # Not taken with the switch off.
+        off = kernels(False, "nvfp4", mx.bfloat16, 4, 16, 768, 2, 1, 4)
+        self.assertNotIn("_p1_", off[0])
+
+        # The variable, when set, decides alone.
+        fn = self.gather_p1_case("mxfp8", mx.bfloat16, 4, 16, 96, 2, 1, 5)
+        saved = os.environ.get(self.GATHER_P1_ENV)
+        try:
+            os.environ[self.GATHER_P1_ENV] = "1"
+            mx.metal._set_qmv_gather_p1(False)
+            _, names = self.traced(mx.gpu, fn)
+            self.assertTrue(any("_gather_qmv_p1_" in n for n in names))
+            os.environ[self.GATHER_P1_ENV] = "0"
+            mx.metal._set_qmv_gather_p1(True)
+            _, names = self.traced(mx.gpu, fn)
+            self.assertFalse(any("_gather_qmv_p1_" in n for n in names))
+        finally:
+            mx.metal._set_qmv_gather_p1(False)
+            if saved is None:
+                os.environ.pop(self.GATHER_P1_ENV, None)
+            else:
+                os.environ[self.GATHER_P1_ENV] = saved
+
+
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
