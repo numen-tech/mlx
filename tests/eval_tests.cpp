@@ -1,10 +1,67 @@
 // Copyright © 2023 Apple Inc.
 
+#include <random>
+#include <unordered_map>
+
 #include "doctest/doctest.h"
 
 #include "mlx/mlx.h"
+#include "mlx/transforms_impl.h"
 
 using namespace mlx::core;
+
+TEST_CASE("test eval degree map matches unordered_map") {
+  // The operations eval_impl uses, in random order, on ids as array ids are:
+  // nonzero, aligned and clustered. Few ids in some rounds, so that erased
+  // ids come back, and many in others, so that the table grows.
+  std::mt19937_64 rng(7);
+  for (int round = 0; round < 60; round++) {
+    detail::DegreeMap map;
+    std::unordered_map<std::uintptr_t, int> ref;
+    CHECK(map.empty());
+    CHECK_EQ(map.find(0x1000), nullptr);
+    map.erase(0x1000);
+    const int span = (round % 3 == 0) ? 20000 : 1 + int(rng() % 200);
+    const int ops = (round % 3 == 0) ? 60000 : 2000;
+    for (int i = 0; i < ops; i++) {
+      std::uintptr_t id = 0x100000000ull + (rng() % span) * 96;
+      switch (rng() % 5) {
+        case 0:
+          map.insert(id, 1 + int(i % 3));
+          ref.insert({id, 1 + int(i % 3)});
+          break;
+        case 1:
+          map[id]++;
+          ref[id]++;
+          break;
+        case 2:
+          map[id] -= 1;
+          ref[id] -= 1;
+          break;
+        case 3:
+          map.erase(id);
+          ref.erase(id);
+          break;
+        default: {
+          auto found = map.find(id);
+          auto it = ref.find(id);
+          REQUIRE_EQ(found != nullptr, it != ref.end());
+          if (found) {
+            REQUIRE_EQ(*found, it->second);
+          }
+        }
+      }
+      REQUIRE_EQ(map.empty(), ref.empty());
+    }
+    for (auto& [id, count] : ref) {
+      auto found = map.find(id);
+      REQUIRE(found != nullptr);
+      REQUIRE_EQ(*found, count);
+      map.erase(id);
+    }
+    CHECK(map.empty());
+  }
+}
 
 TEST_CASE("test eval") {
   {

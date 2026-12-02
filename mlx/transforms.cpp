@@ -115,7 +115,7 @@ array eval_impl(std::vector<array> outputs, bool async) {
 
   {
     // Record the degree of each input
-    std::unordered_map<std::uintptr_t, int> cache;
+    detail::DegreeMap cache;
 
     std::stack<std::pair<std::reference_wrapper<array>, int>> dfs;
     dfs.emplace(synchronizer, 0);
@@ -160,15 +160,15 @@ array eval_impl(std::vector<array> outputs, bool async) {
         }
 
         // All siblings have the same degree
-        auto cache_it = cache.find(in.id());
-        if (cache_it == cache.end()) {
+        auto degree = cache.find(in.id());
+        if (degree == nullptr) {
           dfs.emplace(in, 0);
-          cache.insert({in.id(), 1});
+          cache.insert(in.id(), 1);
           for (auto& s : in.siblings()) {
-            cache.insert({s.id(), 1});
+            cache.insert(s.id(), 1);
           }
         } else {
-          cache_it->second++;
+          (*degree)++;
           for (auto& s : in.siblings()) {
             cache[s.id()]++;
           }
@@ -209,10 +209,10 @@ array eval_impl(std::vector<array> outputs, bool async) {
           break;
         }
 
-        auto it = cache.find(in.id());
-        it->second -= 1;
+        auto degree = cache.find(in.id());
+        *degree -= 1;
 
-        if (it->second != 0) {
+        if (*degree != 0) {
           for (auto& s : in.siblings()) {
             cache[s.id()] -= 1;
           }
@@ -220,7 +220,7 @@ array eval_impl(std::vector<array> outputs, bool async) {
         }
 
         // Remove input and siblings from cache
-        cache.erase(it);
+        cache.erase(in.id());
         for (auto& s : in.siblings()) {
           cache.erase(s.id());
         }

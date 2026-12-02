@@ -2,9 +2,124 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
 #include "mlx/api.h"
 
 namespace mlx::core::detail {
+
+// eval_impl's degree of each array, keyed by array id (never 0), with the
+// std::unordered_map operations it uses, in one flat table: unordered_map
+// allocates a node per array of the graph on every eval. A pointer find() or
+// operator[] returns is valid until the next insertion.
+class DegreeMap {
+ public:
+  // The count of id, or nullptr.
+  int* find(std::uintptr_t id) {
+    auto slot = lookup(id);
+    return (slot && slot->present) ? &slot->count : nullptr;
+  }
+
+  // Adds id with this count unless it is present (unordered_map::insert).
+  void insert(std::uintptr_t id, int count) {
+    auto& slot = slot_for(id);
+    if (!slot.present) {
+      slot.present = true;
+      slot.count = count;
+      size_++;
+    }
+  }
+
+  // The count of id, added as 0 if absent (unordered_map::operator[]).
+  int& operator[](std::uintptr_t id) {
+    auto& slot = slot_for(id);
+    if (!slot.present) {
+      slot.present = true;
+      slot.count = 0;
+      size_++;
+    }
+    return slot.count;
+  }
+
+  void erase(std::uintptr_t id) {
+    if (auto slot = lookup(id); slot && slot->present) {
+      // The slot stays in its probe sequence, marked absent.
+      slot->present = false;
+      size_--;
+    }
+  }
+
+  bool empty() const {
+    return size_ == 0;
+  }
+
+ private:
+  struct Slot {
+    std::uintptr_t id{0};
+    int count{0};
+    bool present{false};
+  };
+
+  static size_t home(std::uintptr_t id, size_t mask) {
+    return static_cast<size_t>((id * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+  }
+
+  // The slot holding id, present or erased, or nullptr.
+  Slot* lookup(std::uintptr_t id) {
+    if (slots_.empty()) {
+      return nullptr;
+    }
+    const size_t mask = slots_.size() - 1;
+    for (size_t i = home(id, mask); slots_[i].id != 0; i = (i + 1) & mask) {
+      if (slots_[i].id == id) {
+        return &slots_[i];
+      }
+    }
+    return nullptr;
+  }
+
+  // The slot holding id, present or erased, or a new one for it.
+  Slot& slot_for(std::uintptr_t id) {
+    if ((used_ + 1) * 2 > slots_.size()) {
+      grow();
+    }
+    const size_t mask = slots_.size() - 1;
+    size_t i = home(id, mask);
+    while (slots_[i].id != 0 && slots_[i].id != id) {
+      i = (i + 1) & mask;
+    }
+    if (slots_[i].id == 0) {
+      slots_[i].id = id;
+      used_++;
+    }
+    return slots_[i];
+  }
+
+  // Doubles the table (64 slots at first), dropping the erased ids.
+  void grow() {
+    std::vector<Slot> old(slots_.empty() ? 64 : slots_.size() * 2);
+    old.swap(slots_);
+    used_ = 0;
+    const size_t mask = slots_.size() - 1;
+    for (auto& slot : old) {
+      if (slot.present) {
+        size_t i = home(slot.id, mask);
+        while (slots_[i].id != 0) {
+          i = (i + 1) & mask;
+        }
+        slots_[i] = slot;
+        used_++;
+      }
+    }
+  }
+
+  std::vector<Slot> slots_;
+  // Slots with an id, erased ones included, and present ids.
+  size_t used_{0};
+  size_t size_{0};
+};
 
 MLX_API std::pair<std::vector<array>, std::vector<array>> vmap_trace(
     const std::function<std::vector<array>(const std::vector<array>&)>& fun,
