@@ -1,5 +1,6 @@
 // Copyright © 2026 Apple Inc.
 
+#include <cstdlib>
 #include <thread>
 
 #include "doctest/doctest.h"
@@ -111,4 +112,44 @@ TEST_CASE("test metal counters skip eval error recovery") {
   CHECK_THROWS(eval(outs[0]));
   CHECK_EQ(metal::counters().syncs, 0);
   CHECK(all(equal(b, array(6.0f), gpu), gpu).item<bool>());
+}
+
+TEST_CASE("test the eval level order encodes launches level by level") {
+  if (std::getenv("MLX_EVAL_LEVEL_ORDER") != nullptr) {
+    // The variable decides alone: there are no two arms to compare.
+    return;
+  }
+  Device gpu = Device::gpu;
+  auto x = random::normal({32, 32}, float32, 0.0, 1.0, std::nullopt, gpu);
+  eval(x);
+
+  // Two chains of six launches from x. Every launch of b is followed by two
+  // nodes that only share its buffer, so b is three times as many graph nodes
+  // deep as a, and the breadth-first tape runs b's first launches before a's
+  // first and the rest out of step.
+  auto run = [&](bool level_order) {
+    auto a = x;
+    auto b = x;
+    for (int i = 0; i < 6; ++i) {
+      a = sin(a, gpu);
+      b = squeeze(expand_dims(cos(b, gpu), 0, gpu), 0, gpu);
+    }
+    auto y = add(a, b, gpu);
+    synchronize(default_stream(gpu));
+    set_eval_level_order(level_order);
+    metal::reset();
+    eval(y);
+    auto barriers = metal::counters().barriers;
+    set_eval_level_order(false);
+    return std::make_pair(y, barriers);
+  };
+
+  auto [y_off, barriers_off] = run(false);
+  auto [y_on, barriers_on] = run(true);
+  // Seven levels of launches (six of sin and cos side by side, then the add):
+  // one barrier between two levels.
+  CHECK_EQ(barriers_on, 6);
+  CHECK_GT(barriers_off, barriers_on);
+  CHECK(array_equal(y_on, y_off).item<bool>());
+  CHECK_FALSE(eval_level_order());
 }
