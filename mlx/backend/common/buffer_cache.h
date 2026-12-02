@@ -6,6 +6,7 @@
 #include <cassert>
 #include <functional>
 #include <map>
+#include <vector>
 
 namespace mlx::core {
 
@@ -36,23 +37,48 @@ class BufferCache {
     }
 
     // Collect from the cache.
-    T* buf = it->second->buf;
+    BufferHolder* bh = it->second;
+    T* buf = bh->buf;
     pool_size_ -= it->first;
 
-    // Remove from record.
-    remove_from_list(it->second);
-    buffer_pool_.erase(it);
+    // Remove from record. The holder and the map node are kept for the next
+    // recycle_to_cache(), so that a buffer going out of and back into the
+    // cache allocates and frees nothing.
+    unlink(bh);
+    if (spare_.size() < max_spare_) {
+      spare_.push_back({buffer_pool_.extract(it), bh});
+    } else {
+      buffer_pool_.erase(it);
+      delete bh;
+    }
     return buf;
   }
 
   void recycle_to_cache(T* buf) {
     assert(buf);
+    recycle_to_cache(buf, get_size_(buf));
+  }
+
+  // The same, for a caller that already has the buffer's size.
+  void recycle_to_cache(T* buf, size_t size) {
+    assert(buf);
     // Add to cache.
-    BufferHolder* bh = new BufferHolder(buf);
-    add_at_head(bh);
-    size_t size = get_size_(buf);
     pool_size_ += size;
-    buffer_pool_.emplace(size, bh);
+    if (!spare_.empty()) {
+      auto [node, bh] = std::move(spare_.back());
+      spare_.pop_back();
+      bh->prev = nullptr;
+      bh->next = nullptr;
+      bh->buf = buf;
+      add_at_head(bh);
+      node.key() = size;
+      node.mapped() = bh;
+      buffer_pool_.insert(std::move(node));
+    } else {
+      BufferHolder* bh = new BufferHolder(buf);
+      add_at_head(bh);
+      buffer_pool_.emplace(size, bh);
+    }
   }
 
   int release_cached_buffers(size_t min_bytes_to_free) {
@@ -76,7 +102,9 @@ class BufferCache {
         });
         assert(it != buffer_pool_.end());
         buffer_pool_.erase(it);
-        remove_from_list(tail_);
+        BufferHolder* released = tail_;
+        unlink(released);
+        delete released;
       }
 
       pool_size_ -= total_bytes_freed;
@@ -95,6 +123,10 @@ class BufferCache {
     pool_size_ = 0;
     head_ = nullptr;
     tail_ = nullptr;
+    for (auto& [node, holder] : spare_) {
+      delete holder;
+    }
+    spare_.clear();
     return n_release;
   }
 
@@ -127,7 +159,8 @@ class BufferCache {
     }
   }
 
-  void remove_from_list(BufferHolder* to_remove) {
+  // Takes the holder out of the list; the caller keeps or deletes it.
+  void unlink(BufferHolder* to_remove) {
     if (to_remove->prev && to_remove->next) { // if middle
       to_remove->prev->next = to_remove->next;
       to_remove->next->prev = to_remove->prev;
@@ -141,14 +174,22 @@ class BufferCache {
       head_ = nullptr;
       tail_ = nullptr;
     }
-
-    delete to_remove;
   }
 
-  std::multimap<size_t, BufferHolder*> buffer_pool_;
+  using BufferPool = std::multimap<size_t, BufferHolder*>;
+  struct Spare {
+    typename BufferPool::node_type node;
+    BufferHolder* holder;
+  };
+
+  BufferPool buffer_pool_;
   BufferHolder* head_{nullptr};
   BufferHolder* tail_{nullptr};
   size_t pool_size_{0};
+  // Map nodes and holders of buffers that left the cache, for the next ones
+  // that enter it.
+  std::vector<Spare> spare_;
+  static constexpr size_t max_spare_ = 1024;
 
   const size_t page_size_;
   std::function<size_t(T*)> get_size_;

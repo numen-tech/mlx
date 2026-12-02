@@ -1,14 +1,20 @@
 // Copyright © 2023-2026 Apple Inc.
 
+#include <algorithm>
 #include <chrono>
 #include <future>
+#include <list>
+#include <map>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 #include "doctest/doctest.h"
 
 #include "mlx/allocator.h"
+#include "mlx/backend/common/buffer_cache.h"
 #include "mlx/device.h"
 #include "mlx/memory.h"
 #include "mlx/ops.h"
@@ -17,6 +23,134 @@
 #include "mlx/transforms.h"
 
 using namespace mlx::core;
+
+namespace {
+
+// What BufferCache does, written the plain way: the buffers by size (equal
+// sizes in the order they came in) and by age.
+struct ReferenceBufferCache {
+  size_t page_size;
+  std::multimap<size_t, size_t*> by_size;
+  std::list<size_t*> by_age; // newest first
+  size_t pool_size{0};
+  std::vector<size_t*> freed;
+
+  size_t* reuse(size_t size) {
+    auto it = by_size.lower_bound(size);
+    if (it == by_size.end() ||
+        it->first >= std::min(2 * size, size + 2 * page_size)) {
+      return nullptr;
+    }
+    auto buf = it->second;
+    pool_size -= it->first;
+    by_age.remove(buf);
+    by_size.erase(it);
+    return buf;
+  }
+
+  void recycle(size_t* buf) {
+    by_age.push_front(buf);
+    pool_size += *buf;
+    by_size.emplace(*buf, buf);
+  }
+
+  int release(size_t min_bytes) {
+    if (min_bytes >= 0.9 * pool_size) {
+      return clear();
+    }
+    int n = 0;
+    size_t total = 0;
+    while (!by_age.empty() && total < min_bytes) {
+      auto buf = by_age.back();
+      by_age.pop_back();
+      total += *buf;
+      freed.push_back(buf);
+      n++;
+      auto its = by_size.equal_range(*buf);
+      by_size.erase(std::find_if(its.first, its.second, [buf](auto& el) {
+        return el.second == buf;
+      }));
+    }
+    pool_size -= total;
+    return n;
+  }
+
+  int clear() {
+    int n = 0;
+    for (auto& [size, buf] : by_size) {
+      freed.push_back(buf);
+      n++;
+    }
+    by_size.clear();
+    by_age.clear();
+    pool_size = 0;
+    return n;
+  }
+};
+
+} // namespace
+
+TEST_CASE("test buffer cache hands out the same buffers as the plain one") {
+  // A "buffer" is its size. Sizes repeat, so that equal keys are common.
+  const size_t page = 4096;
+  std::vector<size_t> sizes;
+  std::mt19937_64 rng(11);
+  for (int i = 0; i < 3000; i++) {
+    size_t pages = 1 + rng() % 24;
+    sizes.push_back((rng() % 3 == 0) ? 64 + rng() % 4000 : pages * page);
+  }
+
+  std::vector<size_t*> freed;
+  BufferCache<size_t> cache(
+      page, [](size_t* buf) { return *buf; }, [&freed](size_t* buf) {
+        freed.push_back(buf);
+      });
+  ReferenceBufferCache ref{page};
+  std::vector<size_t*> out; // buffers outside the cache
+  for (auto& s : sizes) {
+    out.push_back(&s);
+  }
+
+  for (int step = 0; step < 200000; step++) {
+    auto op = rng() % 100;
+    if (op < 48 && !out.empty()) {
+      auto i = rng() % out.size();
+      auto buf = out[i];
+      out[i] = out.back();
+      out.pop_back();
+      if (rng() % 2) {
+        cache.recycle_to_cache(buf);
+      } else {
+        cache.recycle_to_cache(buf, *buf);
+      }
+      ref.recycle(buf);
+    } else if (op < 96) {
+      size_t want = (rng() % 3 == 0) ? 64 + rng() % 4000
+                                     : (1 + rng() % 24) * page;
+      auto got = cache.reuse_from_cache(want);
+      REQUIRE_EQ(got, ref.reuse(want));
+      if (got) {
+        out.push_back(got);
+      }
+    } else if (op < 99) {
+      size_t bytes = rng() % (64 * page);
+      REQUIRE_EQ(cache.release_cached_buffers(bytes), ref.release(bytes));
+    } else {
+      REQUIRE_EQ(cache.clear(), ref.clear());
+    }
+    REQUIRE_EQ(cache.cache_size(), ref.pool_size);
+    // Released buffers: the same ones (clear() frees in size order in both).
+    REQUIRE_EQ(freed.size(), ref.freed.size());
+    if (!freed.empty()) {
+      REQUIRE(freed == ref.freed);
+      for (auto buf : freed) {
+        out.push_back(buf);
+      }
+      freed.clear();
+      ref.freed.clear();
+    }
+  }
+}
 
 TEST_CASE("test simple allocations") {
   {

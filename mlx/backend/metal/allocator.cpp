@@ -185,10 +185,13 @@ void MetalAllocator::free(Buffer buffer) {
   if (buf == nullptr) {
     return;
   }
+  // Read the length before taking the lock, which the evaluating thread and
+  // the completion handlers contend for.
+  const size_t length = buf->length();
   std::unique_lock lk(mutex_);
-  active_memory_ -= buf->length();
+  active_memory_ -= length;
   if (get_cache_memory() < max_pool_size_) {
-    buffer_cache_.recycle_to_cache(buf);
+    buffer_cache_.recycle_to_cache(buf, length);
   } else {
     num_resources_--;
     if (!buf->heap()) {
