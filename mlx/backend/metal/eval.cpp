@@ -1,6 +1,12 @@
 // Copyright © 2023-2024 Apple Inc.
 #include <memory>
 
+#include <cstdlib>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <string>
+
 #include "mlx/backend/gpu/eval.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/utils.h"
@@ -25,6 +31,43 @@ void new_thread_unsafe_stream(Stream s) {
   auto& d = metal::device(s.device);
   encoders.try_emplace(s.index, d, s.index, d.residency_sets());
 }
+
+namespace {
+
+// EXPERIMENT (not for merge): per primitive name, how many evaluations encoded
+// 0, 1 or more launches and how many barriers went in while they did.
+struct PrimitiveStats {
+  struct Row {
+    uint64_t evals{0}, zero{0}, one{0}, launches{0}, barriers{0}, max{0};
+  };
+  std::mutex mtx;
+  std::map<std::string, Row> rows;
+  void add(const char* name, uint64_t launches, uint64_t barriers) {
+    std::lock_guard lk(mtx);
+    auto& r = rows[std::string(name).substr(0, 48)];
+    r.evals++;
+    r.zero += launches == 0;
+    r.one += launches == 1;
+    r.launches += launches;
+    r.barriers += barriers;
+    r.max = std::max(r.max, launches);
+  }
+  ~PrimitiveStats() {
+    for (auto& [name, r] : rows) {
+      std::cerr << "[mlx:primitive-stats] " << name << " evals=" << r.evals
+                << " zero=" << r.zero << " one=" << r.one
+                << " launches=" << r.launches << " max=" << r.max
+                << " barriers=" << r.barriers << std::endl;
+    }
+  }
+};
+
+PrimitiveStats& primitive_stats() {
+  static PrimitiveStats stats;
+  return stats;
+}
+
+} // namespace
 
 void eval(array& arr) {
   metal::ScopedAutoreleasePool pool;
@@ -55,7 +98,20 @@ void eval(array& arr) {
     }
 
     debug_set_primitive_buffer_label(command_buffer, arr.primitive());
+    // EXPERIMENT (MLX_ENCODE_STATS): launches and barriers by primitive.
+    static const bool stats = std::getenv("MLX_ENCODE_STATS") != nullptr;
+    metal::Counters before{};
+    if (stats) {
+      before = metal::counters();
+    }
     arr.primitive().eval_gpu(arr.inputs(), outputs);
+    if (stats) {
+      auto after = metal::counters();
+      primitive_stats().add(
+          arr.primitive().name(),
+          after.dispatches - before.dispatches,
+          after.barriers - before.barriers);
+    }
   }
   outputs.clear();
   outputs_storage = std::move(outputs);
