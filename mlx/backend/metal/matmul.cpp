@@ -1240,7 +1240,9 @@ void gemv_axbpy(
   int sm = 1, sn = 32;
   int bm = 1, bn = 1;
   int n_out_per_tgp;
-  std::ostringstream kname;
+  // A string, not a stream: this name is built on every call.
+  std::string kname;
+  kname.reserve(64);
 
   if (transpose_mat) {
     if (in_vector_len >= 8192 && out_vector_len >= 2048) {
@@ -1263,7 +1265,7 @@ void gemv_axbpy(
     tn = out_vector_len < tn ? 1 : tn;
 
     n_out_per_tgp = bn * sn * tn;
-    kname << "gemv_t_" << type_to_name(out);
+    concatenate(kname, "gemv_t_", type_to_name(out));
 
   } else {
     bm = out_vector_len >= 4096 ? 8 : 4;
@@ -1282,23 +1284,25 @@ void gemv_axbpy(
     tm = out_vector_len < tm ? 1 : tm;
 
     n_out_per_tgp = bm * sm * tm;
-    kname << "gemv_" << type_to_name(out);
+    concatenate(kname, "gemv_", type_to_name(out));
   }
 
   const bool do_axpby = CHECK_AB && (alpha != 1.0f || beta != 0.0f);
 
   // clang-format off
-  kname << "_bm" << bm << "_bn" << bn
-        << "_sm" << sm << "_sn" << sn
-        << "_tm" << tm << "_tn" << tn
-        << "_nc" << !contiguous_kernel
-        << "_axpby" << do_axpby; // clang-format on
+  concatenate(
+      kname,
+      "_bm", bm, "_bn", bn,
+      "_sm", sm, "_sn", sn,
+      "_tm", tm, "_tn", tn,
+      "_nc", !contiguous_kernel,
+      "_axpby", do_axpby); // clang-format on
 
   // Encode and dispatch kernel
   auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = get_gemv_kernel(
       d,
-      kname.str(),
+      kname,
       out,
       transpose_mat,
       bm,
