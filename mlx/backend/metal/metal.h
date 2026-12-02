@@ -38,6 +38,13 @@ struct Counters {
   uint64_t commits;
   uint64_t syncs;
   uint64_t waits;
+  // Memory barriers the command encoders inserted between dispatches (a
+  // dispatch that reads or overwrites what an earlier one of the same encoder
+  // touched since the last barrier), and compute command encoders begun. The
+  // two together count the points where the GPU must finish what came before:
+  // the dependency depth of the encoded work.
+  uint64_t barriers{0};
+  uint64_t encoders{0};
 };
 MLX_API Counters counters();
 MLX_API void reset();
