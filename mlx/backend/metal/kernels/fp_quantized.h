@@ -576,6 +576,150 @@ METAL_FUNC void fp_qmv_impl(
   }
 }
 
+// fp4_e2m1 -> float through the float32 bit pattern: the same sixteen values
+// as Dequantize<4> (0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives, -0
+// included), without the half subnormal product.
+inline float e2m1_to_float(uint32_t n) {
+  uint32_t m = n & 7u;
+  uint32_t b = (m >= 2u) ? (0x3F000000u + (m << 22)) : (m ? 0x3F000000u : 0u);
+  return as_type<float>(b | ((n & 8u) << 28));
+}
+
+// qdot over one uint32 pack read once: the sums of qdot<U, pack_factor, bits>
+// term for term.
+template <typename U, int bits, int wide>
+inline U qdot_pack(uint32_t pk, const thread U* x_thread, U scale) {
+  U accum = 0;
+  if constexpr (bits == 4) {
+    for (int i = 0; i < 2; i++) {
+      uint32_t h = (pk >> (16 * i)) & 0xFFFFu;
+      if constexpr (wide == 2) {
+        accum +=
+            (x_thread[4 * i] * e2m1_to_float(h) +
+             x_thread[4 * i + 1] * e2m1_to_float(h >> 4) +
+             x_thread[4 * i + 2] * e2m1_to_float(h >> 8) +
+             x_thread[4 * i + 3] * e2m1_to_float(h >> 12));
+      } else {
+        accum +=
+            (x_thread[4 * i] * Dequantize<4>{}(h) +
+             x_thread[4 * i + 1] * Dequantize<4>{}(h >> 4) +
+             x_thread[4 * i + 2] * Dequantize<4>{}(h >> 8) +
+             x_thread[4 * i + 3] * Dequantize<4>{}(h >> 12));
+      }
+    }
+  } else {
+    for (int i = 0; i < 4; i++) {
+      accum += x_thread[i] * Dequantize<8>{}(pk >> (8 * i));
+    }
+  }
+  return scale * accum;
+}
+
+// fp_qmv_impl's sums in fp_qmv_fast_impl's loop (numen-tech/gemma4-qat#2311):
+// one pack per thread, so a lane owns the same pack_factor values of every
+// SIMD_SIZE * pack_factor block and adds one scale * dot per block per row,
+// exactly as fp_qmv_impl does, and the simdgroup sums the same 32 lane values.
+// No read is clamped: the K tail that is not a whole block is whole packs
+// (the group size is a multiple of pack_factor), so it falls on the low lanes
+// only and a lane predicate replaces the guarded loads. Takes any K, and an
+// out_vec_size that is a multiple of the output tile. wide = 1 reads a
+// lane's x values and each row's pack once per block as vectors.
+template <
+    typename T,
+    int group_size,
+    int bits,
+    bool has_global_scale = false,
+    int results_per_simdgroup = 4,
+    int wide = 0>
+METAL_FUNC void fp_qmv_p1_impl(
+    const device uint32_t* w,
+    const device uint8_t* scales,
+    const device float* global_scale,
+    const device T* x,
+    device T* y,
+    const constant int& in_vec_size,
+    const constant int& out_vec_size,
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  constexpr int packs_per_thread = 1;
+  constexpr int num_simdgroups = 2;
+  constexpr int pack_factor = get_pack_factor<32, bits>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<32>();
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * SIMD_SIZE;
+  constexpr int scale_step_per_thread = group_size / values_per_thread;
+
+  const device uint8_t* ws = (const device uint8_t*)w;
+
+  typedef float U;
+  thread U x_thread[values_per_thread];
+  thread U result[results_per_simdgroup] = {0};
+
+  const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
+  const int in_vec_size_g = in_vec_size / group_size;
+  const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
+      simd_gid * results_per_simdgroup;
+
+  ws += out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
+  scales += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
+  x += tid.x * in_vec_size + simd_lid * values_per_thread;
+  y += tid.x * out_vec_size + out_row;
+
+  // Whole blocks, plus one more for the lanes the tail reaches.
+  const int tail = in_vec_size % block_size;
+  const int blocks = in_vec_size / block_size +
+      ((int(simd_lid) * values_per_thread < tail) ? 1 : 0);
+
+  for (int b = 0; b < blocks; b++) {
+    if constexpr (wide == 0) {
+      load_vector<T, U, values_per_thread>(x, x_thread);
+    } else {
+#pragma unroll
+      for (int i = 0; i < values_per_thread / 4; i++) {
+        auto xv = *(const device packed_vec<T, 4>*)(x + 4 * i);
+        x_thread[4 * i] = U(xv[0]);
+        x_thread[4 * i + 1] = U(xv[1]);
+        x_thread[4 * i + 2] = U(xv[2]);
+        x_thread[4 * i + 3] = U(xv[3]);
+      }
+    }
+
+    for (int row = 0; row < results_per_simdgroup; row++) {
+      auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+      const device auto* sl = scales + row * in_vec_size_g;
+
+      U s = dequantize_scale<U, group_size>(sl[0]);
+      if constexpr (wide == 0) {
+        result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
+      } else {
+        result[row] += qdot_pack<U, bits, wide>(
+            *(const device uint32_t*)wl, x_thread, s);
+      }
+    }
+
+    ws += block_size * bytes_per_pack / pack_factor;
+    scales += block_size / group_size;
+    x += block_size;
+  }
+
+  float inv_scale_enc = 1.0f;
+  if constexpr (has_global_scale) {
+    inv_scale_enc = *global_scale / (F8E4M3_MAX * F4E2M1_MAX);
+  }
+
+  for (int row = 0; row < results_per_simdgroup; row++) {
+    result[row] = simd_sum(result[row]);
+    if (simd_lid == 0) {
+      if constexpr (has_global_scale) {
+        y[row] = static_cast<T>(result[row] * inv_scale_enc);
+      } else {
+        y[row] = static_cast<T>(result[row]);
+      }
+    }
+  }
+}
+
 // Quantized matrix-vector for a small batch of input vectors, the M in
 // [2, vector_limit) band between qmv (M==1) and qmm. Each thread owns one
 // output row that k_lanes lanes reduce over K; the vecs_per_tg vectors are
@@ -1772,6 +1916,78 @@ template <typename T, int group_size, int bits, bool has_global_scale = false>
       s_strides,
       tid);
   fp_qmv_impl<T, group_size, bits, has_global_scale>(
+      w,
+      scales,
+      global_scale,
+      x,
+      y,
+      in_vec_size,
+      out_vec_size,
+      tid,
+      simd_gid,
+      simd_lid);
+}
+
+template <
+    typename T,
+    int group_size,
+    int bits,
+    bool has_global_scale = false,
+    int results_per_simdgroup = 4,
+    int wide = 0>
+[[kernel]] void fp_gather_qmv_p1(
+    const device uint32_t* w,
+    const device uint8_t* scales,
+    const device float* global_scale,
+    const device T* x,
+    const device uint32_t* lhs_indices,
+    const device uint32_t* rhs_indices,
+    device T* y,
+    const constant int& in_vec_size,
+    const constant int& out_vec_size,
+    const constant int& x_batch_ndims,
+    const constant int* x_shape,
+    const constant int64_t* x_strides,
+    const constant int& w_batch_ndims,
+    const constant int* w_shape,
+    const constant int64_t* w_strides,
+    const constant int64_t* s_strides,
+    const constant int& batch_ndims,
+    const constant int* batch_shape,
+    const constant int64_t* lhs_strides,
+    const constant int64_t* rhs_strides,
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  int M = x_shape[x_batch_ndims];
+  adjust_matrix_offsets<has_global_scale>(
+      x,
+      w,
+      scales,
+      global_scale,
+      lhs_indices,
+      rhs_indices,
+      y,
+      out_vec_size * M,
+      batch_ndims,
+      batch_shape,
+      lhs_strides,
+      rhs_strides,
+      x_batch_ndims,
+      x_shape,
+      x_strides,
+      w_batch_ndims,
+      w_shape,
+      w_strides,
+      s_strides,
+      tid);
+  fp_qmv_p1_impl<
+      T,
+      group_size,
+      bits,
+      has_global_scale,
+      results_per_simdgroup,
+      wide>(
       w,
       scales,
       global_scale,

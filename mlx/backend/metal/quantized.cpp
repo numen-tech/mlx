@@ -2071,6 +2071,62 @@ void gather_qmv(
   bool fast = N % bn == 0 && K % qmv_fast_k_alignment(bits, mode) == 0;
   // An implied bias is a bias, so it never comes with a global scale.
   const bool implied = is_implied_bias(biases);
+
+  // EXPERIMENT (stream C): MLX_GATHER_QMV_P1=<results>[w]
+  if (const char* v = std::getenv("MLX_GATHER_QMV_P1");
+      v != nullptr && !fast && mode.rfind("affine", 0) != 0) {
+    int r = v[0] - '0';
+    int wide = (v[1] == 'w') ? 1 : ((v[1] >= '0' && v[1] <= '9') ? v[1] - '0' : 0);
+    if ((r == 2 || r == 4 || r == 8) && N % (2 * r) == 0) {
+      concatenate(
+          kname,
+          mode,
+          "_gather_qmv_p1_",
+          type_string,
+          "_gs_",
+          group_size,
+          "_b_",
+          bits,
+          global_scale ? "_hgs" : "",
+          "_r_",
+          r,
+          "_w_",
+          wide);
+      auto kernel = get_quantized_kernel_wrapped(
+          d,
+          kname,
+          "gather_qmv_p1",
+          mode,
+          type_string,
+          group_size,
+          bits,
+          global_scale.has_value(),
+          r,
+          wide);
+      auto& compute_encoder = metal::get_command_encoder(s);
+      compute_encoder.set_compute_pipeline_state(kernel);
+      compute_encoder.set_input_array(w, 0);
+      compute_encoder.set_input_array(scales, 1);
+      if (global_scale) {
+        compute_encoder.set_input_array(*global_scale, 2);
+      }
+      int c = 3;
+      compute_encoder.set_input_array(x, c++);
+      compute_encoder.set_input_array(lhs_indices, c++);
+      compute_encoder.set_input_array(rhs_indices, c++);
+      compute_encoder.set_output_array(out, c++);
+      compute_encoder.set_bytes(K, c++);
+      compute_encoder.set_bytes(N, c++);
+      c = add_strides_and_shapes(
+          compute_encoder, false, x, w, scales, biases, c);
+      add_gather_strides_and_shapes(
+          compute_encoder, lhs_indices, rhs_indices, c);
+      compute_encoder.dispatch_threadgroups(
+          MTL::Size(M, N / (2 * r), B), group_dims);
+      return;
+    }
+  }
+
   concatenate(
       kname,
       mode + (fast ? "_gather_qmv_fast_" : "_gather_qmv_"),
