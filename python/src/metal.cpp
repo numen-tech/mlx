@@ -61,6 +61,12 @@ void init_metal(nb::module_& m) {
       "Turn the quantized-matmul row-stride route on or off, as "
       "MLX_QMM_ROW_STRIDE does.");
   metal.def(
+      "_set_qmv_gather_p1",
+      &mx::metal::set_qmv_gather_p1,
+      "enabled"_a,
+      "Turn the one-pack gather_qmv route on or off, as MLX_QMV_GATHER_P1 "
+      "does.");
+  metal.def(
       "is_available",
       &mx::metal::is_available,
       R"pbdoc(

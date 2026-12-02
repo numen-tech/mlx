@@ -168,6 +168,7 @@
 #define instantiate_quantized_all_single(type, mode, group_size, bits) \
   instantiate_quantized(mode, gather_qmv_fast, type, group_size, bits) \
   instantiate_quantized(mode, gather_qmv, type, group_size, bits)      \
+  instantiate_quantized(mode, gather_qmv_p1, type, group_size, bits)   \
   instantiate_quantized(mode, gather_qvm, type, group_size, bits) \
   instantiate_quantized(mode, gather_qmm_n, type, group_size, bits)
 
