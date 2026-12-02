@@ -54,6 +54,16 @@ class MLX_API CommandEncoder {
   void add_temporary(array arr);
   void add_temporaries(std::vector<array> arrays);
 
+  // Keep a buffer alive until the current command buffer completes; commit()
+  // moves the list into that buffer's completion handler. A buffer bound
+  // by several operations is listed once per operation, back-to-back repeats
+  // excepted (the idea is ml-explore/mlx#4048's).
+  void retain_until_completed(const std::shared_ptr<array::Data>& data) {
+    if (data && (retained_.empty() || retained_.back() != data)) {
+      retained_.push_back(data);
+    }
+  }
+
   void dispatch_threadgroups(MTL::Size grid_dims, MTL::Size group_dims);
   void dispatch_threads(MTL::Size grid_dims, MTL::Size group_dims);
   void maybeInsertBarrier();
@@ -138,6 +148,8 @@ class MLX_API CommandEncoder {
   bool needs_barrier_{false};
   bool concurrent_{false};
   std::vector<array> temporaries_;
+  // Buffers the current command buffer's completion handler releases.
+  std::vector<std::shared_ptr<array::Data>> retained_;
   std::unordered_set<MTL::Resource*> prev_inputs_;
   std::unordered_set<MTL::Resource*> prev_outputs_;
   std::unordered_set<MTL::Resource*> next_inputs_;

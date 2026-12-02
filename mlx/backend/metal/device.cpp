@@ -570,10 +570,22 @@ void CommandEncoder::commit(std::function<void()> completion) {
   // Metal locks a command buffer's residency at commit time, so attach any
   // sets created since the last commit first.
   residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
+  // The buffers gpu::eval retained for this command buffer, released when the
+  // handler is. Behind one pointer, so that copying the handler (metal-cpp
+  // copies it into its block) does not copy the list.
+  std::shared_ptr<std::vector<std::shared_ptr<array::Data>>> retained;
+  if (!retained_.empty()) {
+    const auto count = retained_.size();
+    retained = std::make_shared<std::vector<std::shared_ptr<array::Data>>>(
+        std::move(retained_));
+    retained_.clear();
+    retained_.reserve(count);
+  }
   buffer_->addCompletedHandler(
       [&error_ = error_,
        wait_events = std::move(wait_events_),
        signal_events = std::move(signal_events_),
+       retained = std::move(retained),
        completion = std::move(completion)](MTL::CommandBuffer* cbuf) mutable {
         if (completion) {
           completion();
