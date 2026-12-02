@@ -34,6 +34,11 @@ auto get_quantized_kernel_wrapped(
     int group_size,
     int bits,
     Args... args) {
+  // The template definition is only the source of a kernel that is not
+  // compiled yet: skip building it for one that is.
+  if (auto kernel = d.cached_kernel(name)) {
+    return kernel;
+  }
   std::string template_def;
   // "affine" -> affine_<func>; "affine_sym" (bias-free) -> affine_sym_<func>;
   // other modes use the fp kernels.

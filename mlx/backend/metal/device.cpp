@@ -994,6 +994,44 @@ MTL::ComputePipelineState* Device::get_kernel_(
   return kernel.get();
 }
 
+namespace {
+
+// Record a kernel fetch while a kernel trace is running.
+void trace_kernel(const std::string& kname) {
+  if (auto session = kernel_trace_session.load(std::memory_order_relaxed)) {
+    std::lock_guard<std::mutex> lock(kernel_trace_mtx);
+    if (session == kernel_trace_session.load(std::memory_order_relaxed)) {
+      kernel_trace_names.push_back(kname);
+    }
+  }
+}
+
+} // namespace
+
+MTL::ComputePipelineState* Device::cached_kernel(const std::string& name) {
+  MTL::Library* lib = nullptr;
+  {
+    std::shared_lock lock(library_mtx_);
+    if (auto it = library_map_.find(name); it != library_map_.end()) {
+      lib = it->second.get();
+    }
+  }
+  if (!lib) {
+    return nullptr;
+  }
+  std::shared_lock lock(kernel_mtx_);
+  auto library_it = library_kernels_.find(lib);
+  if (library_it == library_kernels_.end()) {
+    return nullptr;
+  }
+  auto kernel_it = library_it->second.find(name);
+  if (kernel_it == library_it->second.end()) {
+    return nullptr;
+  }
+  trace_kernel(name);
+  return kernel_it->second.get();
+}
+
 MTL::ComputePipelineState* Device::get_kernel(
     const std::string& base_name,
     MTL::Library* mtl_lib,
@@ -1001,12 +1039,7 @@ MTL::ComputePipelineState* Device::get_kernel(
     const MTLFCList& func_consts /* = {} */,
     const std::vector<MTL::Function*>& linked_functions /* = {} */) {
   const auto& kname = hash_name.empty() ? base_name : hash_name;
-  if (auto session = kernel_trace_session.load(std::memory_order_relaxed)) {
-    std::lock_guard<std::mutex> lock(kernel_trace_mtx);
-    if (session == kernel_trace_session.load(std::memory_order_relaxed)) {
-      kernel_trace_names.push_back(kname);
-    }
-  }
+  trace_kernel(kname);
   {
     // Multiple readers allowed
     std::shared_lock lock(kernel_mtx_);

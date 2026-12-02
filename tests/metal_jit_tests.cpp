@@ -114,3 +114,46 @@ TEST_CASE("test steel attention nax JIT builds every SDPA configuration") {
     }
   }
 }
+
+TEST_CASE("test a compiled quantized kernel is found without its source") {
+  auto& d = metal::device(Device::gpu);
+  CHECK_EQ(d.cached_kernel("no_such_kernel_library"), nullptr);
+
+  // One row through a 4-bit affine quantized matmul: a qmv kernel. The
+  // second call takes the compiled kernel through Device::cached_kernel(),
+  // which must hand out the same pipeline, record it in a kernel trace as
+  // the first call did, and leave the result as it was.
+  Device gpu = Device::gpu;
+  auto w = random::normal({64, 512}, float32, 0.0, 1.0, std::nullopt, gpu);
+  auto quantized_w = quantize(w, 64, 4, "affine", std::nullopt, gpu);
+  REQUIRE_EQ(quantized_w.size(), 3);
+  auto wq = quantized_w[0];
+  auto scales = quantized_w[1];
+  auto biases = quantized_w[2];
+  auto x = random::normal({1, 512}, float32, 0.0, 1.0, std::nullopt, gpu);
+  eval(wq, scales, biases, x);
+
+  auto run = [&]() {
+    metal::kernel_trace_start();
+    auto y = quantized_matmul(x, wq, scales, biases, true, 64, 4, "affine", gpu);
+    eval(y);
+    std::vector<std::string> quantized;
+    for (auto& name : metal::kernel_trace_stop()) {
+      if (name.find("qm") != std::string::npos) {
+        quantized.push_back(name);
+      }
+    }
+    return std::make_pair(y, quantized);
+  };
+
+  auto [y0, names0] = run();
+  REQUIRE_EQ(names0.size(), 1);
+  auto kernel = d.cached_kernel(names0[0]);
+  REQUIRE(kernel != nullptr);
+  for (int i = 0; i < 3; i++) {
+    auto [y, names] = run();
+    CHECK_EQ(names, names0);
+    CHECK_EQ(d.cached_kernel(names0[0]), kernel);
+    CHECK(array_equal(y, y0).item<bool>());
+  }
+}

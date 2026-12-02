@@ -369,6 +369,12 @@ class MLX_API Device {
 
   void clear_library(const std::string& name);
 
+  // The kernel `name` of the JIT library of the same name, when both are
+  // built already, else nullptr: get_library() and get_kernel() without the
+  // source builder, for a caller whose builder arguments cost something to
+  // make on every call (a template definition string). Never compiles.
+  MTL::ComputePipelineState* cached_kernel(const std::string& name);
+
   MTL::ComputePipelineState* get_kernel(
       const std::string& base_name,
       MTL::Library* mtl_lib,
