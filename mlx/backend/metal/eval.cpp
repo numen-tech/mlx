@@ -32,7 +32,20 @@ void eval(array& arr) {
   auto& encoder = metal::get_command_encoder(s);
   auto* command_buffer = encoder.get_command_buffer();
 
-  auto outputs = arr.outputs();
+  // arr.outputs(), in a vector this thread keeps between calls: its storage
+  // is taken out for the call and put back after, so a nested eval on the
+  // thread allocates its own.
+  static thread_local std::vector<array> outputs_storage;
+  std::vector<array> outputs = std::move(outputs_storage);
+  outputs.clear();
+  {
+    auto& siblings = arr.siblings();
+    auto idx = arr.sibling_position();
+    outputs.reserve(siblings.size() + 1);
+    outputs.insert(outputs.end(), siblings.begin(), siblings.begin() + idx);
+    outputs.push_back(arr);
+    outputs.insert(outputs.end(), siblings.begin() + idx, siblings.end());
+  }
   {
     // If the array is a tracer hold a reference
     // to its inputs so they don't get donated
@@ -44,6 +57,8 @@ void eval(array& arr) {
     debug_set_primitive_buffer_label(command_buffer, arr.primitive());
     arr.primitive().eval_gpu(arr.inputs(), outputs);
   }
+  outputs.clear();
+  outputs_storage = std::move(outputs);
   // Keep the inputs and the siblings alive until the command buffer completes
   // (it holds unretained references): the encoder releases them in the one
   // completion handler commit() adds. Not the output's own buffer, which an
