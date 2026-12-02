@@ -1,6 +1,7 @@
 // Copyright © 2023-2026 Apple Inc.
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -2194,6 +2195,25 @@ void gather_qvm(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
+// The rows per expert (M / E) from which the NAX sorted gather takes its
+// 64-row tile; below it the 32-row tile. Upstream's rule is 64, and it is the
+// rule here unless MLX_GATHER_QMM_TILE64_MIN_ROWS=<n> is in the environment
+// (read on every call): then the 64-row tile is taken from n rows per expert.
+// A value that is not a whole number from 1 to 65536 is ignored. A row's
+// product does not depend on the tile that holds it, so the result is the
+// same either way (python/tests/test_quantized.py compares the two bit for
+// bit). Version: kGatherQmmTile64MinRowsVersion (device.h).
+inline int gather_qmm_tile64_min_rows() {
+  if (const char* v = std::getenv("MLX_GATHER_QMM_TILE64_MIN_ROWS")) {
+    char* end = nullptr;
+    long n = std::strtol(v, &end, 10);
+    if (end != v && *end == '\0' && n >= 1 && n <= 65536) {
+      return static_cast<int>(n);
+    }
+  }
+  return 64;
+}
+
 void gather_qmm_rhs_nax(
     const array& x_,
     const array& w_,
@@ -2249,7 +2269,7 @@ void gather_qmm_rhs_nax(
 
   // Use smaller bm for many experts and few tokens.
   int E = w.size() / w.shape(-1) / w.shape(-2);
-  int bm = (M / E < 64) ? 32 : 64;
+  int bm = (M / E < gather_qmm_tile64_min_rows()) ? 32 : 64;
   int bn = 64, bk = 64;
   int wm = 2, wn = 2;
 

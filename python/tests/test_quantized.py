@@ -4203,6 +4203,155 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     self.assertLess(float(max_error.item()), 5e-2)
                     del y_q, max_error
 
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_gather_qmm_sorted_nax_tile64_min_rows(self):
+        # The NAX sorted gather takes its 64-row tile from 64 rows per expert
+        # (M // E). MLX_GATHER_QMM_TILE64_MIN_ROWS moves that count. Here the
+        # trace names the tile that ran, both tiles give the same bits on
+        # either side of the count, and a value that is not a count from 1 to
+        # 65536 leaves the rule at 64.
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Covers GPU kernels only")
+        key = "MLX_GATHER_QMM_TILE64_MIN_ROWS"
+        saved = os.environ.get(key)
+
+        def run(value, *args, **kwargs):
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = str(value)
+            try:
+                y, names = self.traced_gather_qmm(
+                    mx.gpu, *args, sorted_indices=True, **kwargs
+                )
+            finally:
+                if saved is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = saved
+            self.assertEqual(len(names), 1, names)
+            return y, names[0]
+
+        def tile(name):
+            return int(re.search(r"_bm_(\d+)_", name).group(1))
+
+        def weight_sets(k, mode, bits, gs, dtype, shape):
+            # (arguments after x, keyword arguments) for every form of the
+            # weights the kernel takes in this mode.
+            w = (mx.random.normal(shape, key=k) / shape[-1] ** 0.5).astype(dtype)
+            if mode == "affine":
+                wq, s, b = mx.quantize(w, group_size=gs, bits=bits)
+                kwargs = dict(group_size=gs, bits=bits)
+                implied = mx.array(-(2.0 ** (bits - 1)), dtype)
+                return [((wq, s, b), kwargs), ((wq, s, implied), kwargs)]
+            wq, s = mx.quantize(w, mode=mode)
+            sets = [((wq, s), dict(mode=mode))]
+            if mode == "nvfp4":
+                # One tensor scale per expert.
+                g = mx.stack(
+                    [mx.abs(w[e]).max().astype(mx.float32) for e in range(shape[0])]
+                )
+                qs = [
+                    mx.quantize(w[e], mode=mode, global_scale=g[e])
+                    for e in range(shape[0])
+                ]
+                wq = mx.stack([q for q, _ in qs])
+                s = mx.stack([sc for _, sc in qs])
+                sets.append(((wq, s), dict(mode=mode, global_scale=g)))
+            return sets
+
+        probe = self.gather_implied_weights(
+            np.random.default_rng(0), mx.float16, 4, 64, -8.0, 2, 64, 512
+        )
+        # The sorted kernel takes 16 or more rows at 4 or more rows per expert.
+        x = mx.zeros((16, 1, 512), mx.float16)
+        _, name = run(
+            None,
+            x,
+            *probe[:3],
+            rhs_indices=mx.array([0] * 8 + [1] * 8, mx.uint32),
+            transpose=True,
+            group_size=64,
+            bits=4,
+        )
+        if "_gather_qmm_rhs_nax_" not in name:
+            self.skipTest("requires a GPU with NAX")
+
+        variants = [
+            ("affine", 4, 32),
+            ("affine", 8, 64),
+            ("nvfp4", None, None),
+            ("mxfp4", None, None),
+            ("mxfp8", None, None),
+        ]
+        # (K, D): the input and output widths; 544 is not a multiple of 64.
+        widths = [(512, 64), (512, 544), (544, 512), (2304, 1152)]
+        rows = [4, 8, 16, 24, 31, 32, 33, 48, 63, 64, 65]
+        k = mx.random.key(2434)
+        seen = set()
+        for (mode, bits, gs), dtype, transpose, (K, D), E in product(
+            variants, [mx.float16, mx.bfloat16], [True, False], widths, [4, 16]
+        ):
+            if mode == "affine" and (K if transpose else D) % gs != 0:
+                continue
+            k, kw, kx = mx.random.split(k, 3)
+            shape = (E, D, K) if transpose else (E, K, D)
+            for (args, kwargs), R in product(
+                weight_sets(kw, mode, bits, gs, dtype, shape), rows
+            ):
+                # Rows spread evenly with M a multiple of E, and with the odd
+                # experts empty and M not a multiple of E. M // E is R in both.
+                even = (mx.arange(R * E) * E // (R * E)).astype(mx.uint32)
+                M = R * E + E - 1
+                skewed = mx.arange(M) * E // M
+                skewed = (skewed - skewed % 2).astype(mx.uint32)
+                for idx in (even, skewed):
+                    M = idx.size
+                    kx, k1 = mx.random.split(kx)
+                    x = (mx.random.normal((M, 1, K), key=k1) / K**0.5).astype(dtype)
+                    call = dict(rhs_indices=idx, transpose=transpose, **kwargs)
+                    with self.subTest(
+                        mode=mode,
+                        bits=bits,
+                        dtype=dtype,
+                        transpose=transpose,
+                        K=K,
+                        D=D,
+                        E=E,
+                        M=M,
+                        form=len(args) + len(kwargs),
+                    ):
+                        y, name = run(None, x, *args, **call)
+                        self.assertIn("_gather_qmm_rhs_nax_", name)
+                        self.assertEqual(tile(name), 64 if R >= 64 else 32)
+                        y64, name64 = run(R, x, *args, **call)
+                        self.assertEqual(tile(name64), 64)
+                        y32, name32 = run(R + 1, x, *args, **call)
+                        self.assertEqual(tile(name32), 32)
+                        self.assertEqual(name64.replace("_bm_64_", "_bm_32_"), name32)
+                        self.assert_same_bits(y64, y32)
+                        self.assert_same_bits(y, y32)
+                        seen.add(re.sub(r"_bm_\d+_", "_bm_*_", name32))
+                        if R == 32 and idx is even and E == 16 and K == 512:
+                            for value in ("0", "-32", "abc", "", "32x", "3.5", "65537"):
+                                y_bad, name_bad = run(value, x, *args, **call)
+                                self.assertEqual(name_bad, name, value)
+                                self.assert_same_bits(y_bad, y32)
+        # Every mode ran in both orientations, the affine kernels with a
+        # per-group and with an implied bias, nvfp4 with and without a tensor
+        # scale.
+        for part in (
+            "affine_",
+            "nvfp4_",
+            "mxfp4_",
+            "mxfp8_",
+            "_nt_",
+            "_nn_",
+            "_ib",
+            "_hgs",
+        ):
+            self.assertTrue(any(part in n for n in seen), (part, sorted(seen)))
+
     @unittest.skipIf(mx.cuda.is_available(), "Not implemented for CUDA")
     def test_gather_qmm_sorted_sliced_weight(self):
         E, R, D, N = 8, 64, 256, 64

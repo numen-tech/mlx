@@ -350,6 +350,15 @@ constexpr int kSdpaD512PrefillVersion = 2;
 //    (numen-tech/gemma4-qat#1833).
 constexpr int kGatherImpliedBiasVersion = 1;
 
+// Bumped when the row-tile switch of the NAX sorted gather (quantized.cpp
+// gather_qmm_tile64_min_rows) changes. A binding reads it to tell whether a
+// core carries it.
+// 1: MLX_GATHER_QMM_TILE64_MIN_ROWS=<n>, a whole number from 1 to 65536 read
+//    on every call, makes gather_qmm_rhs_nax take its 64-row tile from n rows
+//    per expert (M / E) instead of from 64. The bits do not depend on the
+//    tile. Unset, nothing changes (numen-tech/gemma4-qat#2434).
+constexpr int kGatherQmmTile64MinRowsVersion = 1;
+
 // Bumped when the quantized-matmul row-stride route (quantized.cpp
 // use_row_stride) changes. A binding reads it to tell whether a core carries
 // it.

@@ -252,6 +252,104 @@ TEST_CASE(
       (!is_nax_available() && !d.is_apple6() && !ultra));
 }
 
+TEST_CASE(
+    "test MLX_GATHER_QMM_TILE64_MIN_ROWS moves the NAX sorted gather's tile") {
+  using namespace mlx::core;
+  CHECK_EQ(kGatherQmmTile64MinRowsVersion, 1);
+  auto dev = mlx::core::Device::gpu;
+  // 16 experts, 32 rows each: the sorted kernel, under upstream's 64.
+  const int E = 16, R = 32, N = 128, K = 512;
+  auto w = astype(random::normal({E, N, K}), float16, dev);
+  auto x = astype(random::normal({E * R, 1, K}), float16, dev);
+  auto idx = astype(floor_divide(arange(E * R, dev), array(R), dev), uint32);
+  auto q = quantize(w, 64, 4, "affine", std::nullopt, dev);
+  eval(x, idx, q[0], q[1], q[2]);
+  // Restores the env and stops the trace on any exit.
+  const char* key = "MLX_GATHER_QMM_TILE64_MIN_ROWS";
+  const char* entry = std::getenv(key);
+  std::optional<std::string> saved =
+      entry ? std::optional<std::string>(entry) : std::nullopt;
+  struct Restore {
+    const char* key;
+    std::optional<std::string>& saved;
+    bool tracing = false;
+    ~Restore() {
+      if (tracing) {
+        kernel_trace_stop();
+      }
+      if (saved) {
+        setenv(key, saved->c_str(), 1);
+      } else {
+        unsetenv(key);
+      }
+    }
+  } restore{key, saved};
+  auto run = [&](const char* value) {
+    if (value) {
+      setenv(key, value, 1);
+    } else {
+      unsetenv(key);
+    }
+    kernel_trace_start();
+    restore.tracing = true;
+    auto y = gather_qmm(
+        x,
+        q[0],
+        q[1],
+        q[2],
+        std::nullopt,
+        idx,
+        true,
+        64,
+        4,
+        "affine",
+        std::nullopt,
+        true,
+        dev);
+    eval(y);
+    restore.tracing = false;
+    std::string gather;
+    for (auto& n : kernel_trace_stop()) {
+      if (n.find("_gather_qmm_rhs_") != std::string::npos) {
+        gather = n;
+      }
+    }
+    return std::make_pair(y, gather);
+  };
+  auto has = [](const std::string& name, const char* part) {
+    return name.find(part) != std::string::npos;
+  };
+  auto [y, name] = run(nullptr);
+  REQUIRE_FALSE(name.empty());
+  const bool nax = has(name, "_gather_qmm_rhs_nax_");
+  CHECK_EQ(nax, is_nax_available());
+  // Every value gives the same bits; with NAX the tile follows the count, and
+  // a value that is not a count from 1 to 65536 leaves the rule at 64.
+  const std::vector<std::pair<const char*, bool>> cases = {
+      {"32", true},
+      {"1", true},
+      {"33", false},
+      {"64", false},
+      {"0", false},
+      {"-32", false},
+      {"32x", false},
+      {"", false},
+      {"65537", false}};
+  if (nax) {
+    CHECK(has(name, "_bm_32_"));
+  }
+  for (auto& [value, tile64] : cases) {
+    auto [y_v, name_v] = run(value);
+    CAPTURE(value);
+    CHECK(array_equal(y_v, y).item<bool>());
+    if (nax) {
+      CHECK(has(name_v, tile64 ? "_bm_64_" : "_bm_32_"));
+    } else {
+      CHECK_EQ(name_v, name);
+    }
+  }
+}
+
 TEST_CASE("test is_nax_available is off under MLX_DISABLE_NAX") {
   // On a gen < 18 GPU NAX is off either way; on gen >= 18 this run checks that
   // the environment variable reaches the cached decision.
