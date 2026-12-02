@@ -72,27 +72,58 @@ bool is_one_of(
 }
 
 // Whether contiguous()'s copy is needed for `out`'s input, as far as can be
-// told before the input is evaluated: Contiguous::eval_gpu's own test on an
-// input that is evaluated already (a weight, an earlier eval's result), and no
-// copy for the fresh output of a launching primitive, seen through the
-// primitives that keep the layout of the buffer they share. Behind a
-// primitive that restrides or cuts its input (a slice, a transpose, a
-// broadcast) the layout is not known here and no copy is assumed.
+// told before the input is evaluated. The walk goes up the input's chain of
+// buffer-sharing primitives: one that restrides or cuts the buffer (a
+// transpose that moves an axis longer than 1, a slice that leaves more than
+// Contiguous::eval_gpu's slack of the buffer unused, a broadcast) means a
+// copy; the fresh output of a launching primitive means none; an array that
+// is evaluated already (a weight, an earlier eval's result) is put to
+// Contiguous::eval_gpu's own test.
 bool contiguous_copies(const array& out) {
   static const std::unordered_set<std::type_index> layout_keeping = {
       typeid(Copy),      typeid(ExpandDims),   typeid(Flatten),
       typeid(Reshape),   typeid(Squeeze),      typeid(StopGradient),
       typeid(Unflatten),
   };
-  const array* in = &out.inputs()[0];
-  while (in->status() == array::Status::unscheduled) {
-    if (!is_one_of(in->primitive(), layout_keeping) || in->inputs().empty()) {
-      return false;
-    }
-    in = &in->inputs()[0];
-  }
+  static const std::unordered_set<std::type_index> restriding = {
+      typeid(AsStrided), typeid(Broadcast), typeid(BroadcastAxes),
+      typeid(Split),     typeid(View),
+  };
   // Contiguous::eval_gpu
   constexpr size_t extra_bytes = 16384;
+  const array* in = &out.inputs()[0];
+  while (in->status() == array::Status::unscheduled) {
+    auto& p = in->primitive();
+    if (in->inputs().empty()) {
+      return false;
+    }
+    auto& up = in->inputs()[0];
+    if (typeid(p) == typeid(Transpose)) {
+      // The same axes longer than 1 in the same order: the same layout.
+      auto longer_than_1 = [](const Shape& shape) {
+        Shape kept;
+        for (auto n : shape) {
+          if (n != 1) {
+            kept.push_back(n);
+          }
+        }
+        return kept;
+      };
+      if (longer_than_1(in->shape()) != longer_than_1(up.shape())) {
+        return true;
+      }
+    } else if (typeid(p) == typeid(Slice)) {
+      if (up.nbytes() > in->nbytes() + extra_bytes) {
+        return true;
+      }
+    } else if (is_one_of(p, restriding)) {
+      return true;
+    } else if (!is_one_of(p, layout_keeping)) {
+      // A launching primitive: its output is row contiguous.
+      return false;
+    }
+    in = &up;
+  }
   auto& c = static_cast<const Contiguous&>(out.primitive());
   return !(in->buffer_size() <= out.nbytes() + extra_bytes &&
            (in->flags().row_contiguous ||
