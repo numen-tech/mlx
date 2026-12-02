@@ -1174,6 +1174,24 @@ bool is_nax_available() {
 #endif
 }
 
+namespace {
+
+// EXPERIMENT: with MLX_ENCODE_STATS set, the counters on stderr at exit.
+struct EncodeStatsAtExit {
+  ~EncodeStatsAtExit() {
+    if (std::getenv("MLX_ENCODE_STATS")) {
+      std::cerr << "[mlx:encode-stats] dispatches="
+                << dispatch_count.load(std::memory_order_relaxed)
+                << " barriers=" << barrier_count.load(std::memory_order_relaxed)
+                << " encoders=" << encoder_count.load(std::memory_order_relaxed)
+                << " commits=" << commit_count.load(std::memory_order_relaxed)
+                << std::endl;
+    }
+  }
+} encode_stats_at_exit;
+
+} // namespace
+
 void count_host_wait() {
   wait_count.fetch_add(1, std::memory_order_relaxed);
 }
