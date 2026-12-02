@@ -1,5 +1,6 @@
 // Copyright © 2023-2024 Apple Inc.
 #include <algorithm>
+#include <iostream>
 #include <atomic>
 #include <cstdlib>
 #include <deque>
@@ -25,6 +26,21 @@
 #include "mlx/utils.h"
 
 namespace mlx::core {
+
+// EXPERIMENT (not for merge): the launch level of the array eval_impl is
+// evaluating (-1 without the level order), and totals for MLX_ENCODE_STATS.
+int experiment_eval_level = -1;
+std::atomic<uint64_t> experiment_evals{0};
+std::atomic<uint64_t> experiment_levels{0};
+struct ExperimentLevelStats {
+  ~ExperimentLevelStats() {
+    if (std::getenv("MLX_ENCODE_STATS")) {
+      std::cerr << "[mlx:level-stats] evals=" << experiment_evals.load()
+                << " levels=" << experiment_levels.load() << std::endl;
+    }
+  }
+};
+static ExperimentLevelStats experiment_level_stats;
 
 static constexpr int MAX_ACTIVE_TASKS = 10;
 
@@ -175,6 +191,7 @@ thread_local int detail::RetainGraph::tracing_counter{0};
 
 array eval_impl(std::vector<array> outputs, bool async) {
   std::deque<array> tape;
+  std::vector<int> tape_levels; // EXPERIMENT
 
   // Make an effort to choose a good output stream, and only create the default
   // stream when there is no other choice.
@@ -371,12 +388,20 @@ array eval_impl(std::vector<array> outputs, bool async) {
         sorted.push_back(std::move(tape[k]));
       }
       tape.swap(sorted);
+      std::sort(levels.begin(), levels.end());
+    }
+    if (level_order) {
+      tape_levels = levels;
+      experiment_evals++;
+      experiment_levels += levels.empty() ? 0 : levels.back();
     }
   }
 
   std::set<Stream> open_streams;
   try {
     while (!tape.empty()) {
+      experiment_eval_level =
+          tape_levels.empty() ? -1 : tape_levels[tape.size() - 1];
       auto arr = std::move(tape.back());
       tape.pop_back();
 

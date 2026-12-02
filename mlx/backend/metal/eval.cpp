@@ -14,6 +14,10 @@
 #include "mlx/scheduler.h"
 #include "mlx/utils.h"
 
+namespace mlx::core {
+extern int experiment_eval_level; // EXPERIMENT
+}
+
 namespace mlx::core::gpu {
 
 void init() {}
@@ -39,12 +43,20 @@ namespace {
 struct PrimitiveStats {
   struct Row {
     uint64_t evals{0}, zero{0}, one{0}, launches{0}, barriers{0}, max{0};
+    uint64_t intra{0};
   };
   std::mutex mtx;
   std::map<std::string, Row> rows;
+  int last_level{-2};
   void add(const char* name, uint64_t launches, uint64_t barriers) {
     std::lock_guard lk(mtx);
     auto& r = rows[std::string(name).substr(0, 48)];
+    // Barriers that are not the one between two launch levels.
+    if (launches > 0) {
+      bool same = mlx::core::experiment_eval_level == last_level;
+      r.intra += same ? barriers : (barriers > 0 ? barriers - 1 : 0);
+      last_level = mlx::core::experiment_eval_level;
+    }
     r.evals++;
     r.zero += launches == 0;
     r.one += launches == 1;
@@ -57,7 +69,8 @@ struct PrimitiveStats {
       std::cerr << "[mlx:primitive-stats] " << name << " evals=" << r.evals
                 << " zero=" << r.zero << " one=" << r.one
                 << " launches=" << r.launches << " max=" << r.max
-                << " barriers=" << r.barriers << std::endl;
+                << " barriers=" << r.barriers << " intra=" << r.intra
+                << std::endl;
     }
   }
 };
