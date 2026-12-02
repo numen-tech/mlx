@@ -27,7 +27,7 @@ void new_thread_unsafe_stream(Stream s) {
 }
 
 void eval(array& arr) {
-  auto pool = metal::new_scoped_memory_pool();
+  metal::ScopedAutoreleasePool pool;
   auto s = arr.primitive().stream();
   auto& encoder = metal::get_command_encoder(s);
   auto* command_buffer = encoder.get_command_buffer();

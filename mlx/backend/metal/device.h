@@ -285,6 +285,21 @@ std::unordered_map<int, CommandEncoder>& get_command_encoders();
 std::unordered_map<int, CommandEncoder>& get_global_command_encoders();
 NS::SharedPtr<NS::AutoreleasePool> new_scoped_memory_pool();
 
+// An autorelease pool for the enclosing scope, as new_scoped_memory_pool()
+// gives, through the Objective-C runtime's own push and pop (what an
+// @autoreleasepool block compiles to) instead of an NSAutoreleasePool object.
+// For a scope entered once per operation.
+class ScopedAutoreleasePool {
+ public:
+  ScopedAutoreleasePool();
+  ~ScopedAutoreleasePool();
+  ScopedAutoreleasePool(const ScopedAutoreleasePool&) = delete;
+  ScopedAutoreleasePool& operator=(const ScopedAutoreleasePool&) = delete;
+
+ private:
+  void* context_;
+};
+
 bool is_nax_available();
 
 // The NAX decision is_nax_available() caches: macOS/iOS 26.2+, not disabled by

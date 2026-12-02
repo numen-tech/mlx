@@ -32,6 +32,13 @@ struct hash<NS::SharedPtr<T>> {
 
 } // namespace std
 
+// The Objective-C runtime's autorelease pool entry points (libobjc; the calls
+// an @autoreleasepool block compiles to), for ScopedAutoreleasePool.
+extern "C" {
+void* objc_autoreleasePoolPush(void);
+void objc_autoreleasePoolPop(void* context);
+}
+
 namespace mlx::core::metal {
 
 namespace {
@@ -1071,6 +1078,13 @@ std::unordered_map<int, CommandEncoder>& get_global_command_encoders() {
 
 NS::SharedPtr<NS::AutoreleasePool> new_scoped_memory_pool() {
   return NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+}
+
+ScopedAutoreleasePool::ScopedAutoreleasePool()
+    : context_(objc_autoreleasePoolPush()) {}
+
+ScopedAutoreleasePool::~ScopedAutoreleasePool() {
+  objc_autoreleasePoolPop(context_);
 }
 
 bool nax_gate(
