@@ -165,6 +165,15 @@ users. Their behavior may change as the implementation evolves.
    that checks for NAX; set it before the process runs any GPU work
    (numen-tech/gemma4-qat#312).
 
+.. envvar:: MLX_GATHER_QMM_TILE64_MIN_ROWS
+
+   Set the number of rows per expert from which a sorted ``gather_qmm`` on a
+   GPU with the NAX kernels takes its 64-row tile; with fewer rows per expert
+   it takes the 32-row tile. A whole number from ``1`` to ``65536``; any other
+   value is ignored. The default is ``64``. The result does not depend on the
+   tile, only the speed does. Read on every call
+   (numen-tech/gemma4-qat#2434).
+
 .. envvar:: MLX_SDPA_BLOCKS
 
    Override the number of reduction blocks used by the Metal scaled
