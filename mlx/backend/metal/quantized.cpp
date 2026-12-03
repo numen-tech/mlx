@@ -814,12 +814,8 @@ inline bool qmv_mma_enabled() {
   return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
-// The one-pack gather_qmv switch (numen-tech/gemma4-qat#2311): off by default.
-// metal::set_qmv_gather_p1(true) (a host's per-load switch) or
-// MLX_QMV_GATHER_P1=1; the variable, when set, decides alone ("1" on, anything
-// else off), so one binary runs both arms. Read only by a gather_qmv call
-// that would take the kernel (gather_qmv). Version:
-// kQmvGatherP1Version (device.h).
+// The one-pack gather_qmv switch (see set_qmv_gather_p1 in metal.h). The
+// environment variable, when set, decides alone.
 static std::atomic<bool> qmv_gather_p1_flag{false};
 
 inline bool qmv_gather_p1_enabled() {
@@ -2257,13 +2253,7 @@ void gather_qvm(
 }
 
 // The rows per expert (M / E) from which the NAX sorted gather takes its
-// 64-row tile; below it the 32-row tile. Upstream's rule is 64, and it is the
-// rule here unless MLX_GATHER_QMM_TILE64_MIN_ROWS=<n> is in the environment
-// (read on every call): then the 64-row tile is taken from n rows per expert.
-// A value that is not a whole number from 1 to 65536 is ignored. A row's
-// product does not depend on the tile that holds it, so the result is the
-// same either way (python/tests/test_quantized.py compares the two bit for
-// bit). Version: kGatherQmmTile64MinRowsVersion (device.h).
+// 64-row tile. A row's product does not depend on the tile that holds it.
 inline int gather_qmm_tile64_min_rows() {
   if (const char* v = std::getenv("MLX_GATHER_QMM_TILE64_MIN_ROWS")) {
     char* end = nullptr;
