@@ -121,6 +121,13 @@ users. Their behavior may change as the implementation evolves.
    Set the breadth-first-search width limit used when constructing an
    evaluation tape. The default is ``20``.
 
+.. envvar:: MLX_MAX_ACTIVE_TASKS
+
+   Set the number of GPU tasks (command buffers) that may be in flight before
+   an evaluation commits its open streams and waits for one to complete. The
+   limit bounds the temporaries that in-flight buffers keep alive; the memory
+   limit still applies above it. Read once. The default is ``10``.
+
 .. envvar:: MLX_MAX_OPS_PER_BUFFER
 
    Override the maximum number of operations encoded in one Metal command

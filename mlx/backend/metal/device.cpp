@@ -41,6 +41,8 @@ std::atomic<uint64_t> dispatch_count{0};
 std::atomic<uint64_t> commit_count{0};
 std::atomic<uint64_t> sync_count{0};
 std::atomic<uint64_t> wait_count{0};
+std::atomic<uint64_t> barrier_count{0};
+std::atomic<uint64_t> encoder_count{0};
 
 // kernel_trace_start() / kernel_trace_stop().
 // A lookup keeps the session it saw and appends only if it is still current,
@@ -434,6 +436,7 @@ void CommandEncoder::add_temporaries(std::vector<array> arrays) {
 void CommandEncoder::maybeInsertBarrier() {
   if (needs_barrier_) {
     get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
+    barrier_count.fetch_add(1, std::memory_order_relaxed);
     needs_barrier_ = false;
     // Preserve the hash tables' buckets for reuse across barrier epochs.
     prev_inputs_.swap(next_inputs_);
@@ -640,6 +643,7 @@ MTL::ComputeCommandEncoder* CommandEncoder::get_command_encoder() {
     encoder_ = NS::RetainPtr(
         buffer_->computeCommandEncoder(MTL::DispatchTypeConcurrent));
     fence_ = NS::TransferPtr(device_.mtl_device()->newFence());
+    encoder_count.fetch_add(1, std::memory_order_relaxed);
   }
   return encoder_.get();
 }
@@ -1123,7 +1127,9 @@ Counters counters() {
       commit_count.load(std::memory_order_relaxed),
       sync_count.load(std::memory_order_relaxed),
       wait_count.load(std::memory_order_relaxed) +
-          scheduler::scheduler().gpu_waits()};
+          scheduler::scheduler().gpu_waits(),
+      barrier_count.load(std::memory_order_relaxed),
+      encoder_count.load(std::memory_order_relaxed)};
 }
 
 void reset() {
@@ -1131,6 +1137,8 @@ void reset() {
   commit_count.store(0, std::memory_order_relaxed);
   sync_count.store(0, std::memory_order_relaxed);
   wait_count.store(0, std::memory_order_relaxed);
+  barrier_count.store(0, std::memory_order_relaxed);
+  encoder_count.store(0, std::memory_order_relaxed);
   scheduler::scheduler().reset_gpu_waits();
 }
 

@@ -813,6 +813,21 @@ inline bool qmv_mma_enabled() {
   return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
+// The one-pack gather_qmv switch (numen-tech/gemma4-qat#2311): off by default.
+// metal::set_qmv_gather_p1(true) (a host's per-load switch) or
+// MLX_QMV_GATHER_P1=1; the variable, when set, decides alone ("1" on, anything
+// else off), so one binary runs both arms. Read only by a gather_qmv call
+// that would take the kernel (gather_qmv). Version:
+// kQmvGatherP1Version (device.h).
+static std::atomic<bool> qmv_gather_p1_flag{false};
+
+inline bool qmv_gather_p1_enabled() {
+  if (const char* v = std::getenv("MLX_QMV_GATHER_P1")) {
+    return std::strcmp(v, "1") == 0;
+  }
+  return qmv_gather_p1_flag.load(std::memory_order_relaxed);
+}
+
 // The GPU half of use_qmv_mma: no simdgroup matrices on Apple6, an Ultra keeps
 // the vector kernels, and qmv_nax (the NAX half of ml-explore/mlx#4712) is not
 // carried.
@@ -2071,6 +2086,52 @@ void gather_qmv(
   bool fast = N % bn == 0 && K % qmv_fast_k_alignment(bits, mode) == 0;
   // An implied bias is a bias, so it never comes with a global scale.
   const bool implied = is_implied_bias(biases);
+
+  // fp_gather_qmv_p1 in place of fp_gather_qmv (never of the fast kernel,
+  // whose two packs per thread sum in another order): the same sums, so the
+  // same bits, without the guarded loads of the last block. An fp mode whose
+  // output is whole tiles; any K.
+  if (!fast && N % bn == 0 && mode.rfind("affine", 0) != 0 &&
+      qmv_gather_p1_enabled()) {
+    concatenate(
+        kname,
+        mode,
+        "_gather_qmv_p1_",
+        type_string,
+        "_gs_",
+        group_size,
+        "_b_",
+        bits,
+        global_scale ? "_hgs" : "");
+    auto kernel = get_quantized_kernel_wrapped(
+        d,
+        kname,
+        "gather_qmv_p1",
+        mode,
+        type_string,
+        group_size,
+        bits,
+        global_scale.has_value());
+    auto& compute_encoder = metal::get_command_encoder(s);
+    compute_encoder.set_compute_pipeline_state(kernel);
+    compute_encoder.set_input_array(w, 0);
+    compute_encoder.set_input_array(scales, 1);
+    if (global_scale) {
+      compute_encoder.set_input_array(*global_scale, 2);
+    }
+    int c = 3;
+    compute_encoder.set_input_array(x, c++);
+    compute_encoder.set_input_array(lhs_indices, c++);
+    compute_encoder.set_input_array(rhs_indices, c++);
+    compute_encoder.set_output_array(out, c++);
+    compute_encoder.set_bytes(K, c++);
+    compute_encoder.set_bytes(N, c++);
+    c = add_strides_and_shapes(compute_encoder, false, x, w, scales, biases, c);
+    add_gather_strides_and_shapes(compute_encoder, lhs_indices, rhs_indices, c);
+    compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+    return;
+  }
+
   concatenate(
       kname,
       mode + (fast ? "_gather_qmv_fast_" : "_gather_qmv_"),
@@ -3402,6 +3463,11 @@ bool qmv_mma_device() {
 void set_quantized_row_stride(bool enabled) {
   // Relaxed, as set_qmv_mma: the host orders the store before the calls.
   quantized_row_stride_flag.store(enabled, std::memory_order_relaxed);
+}
+
+void set_qmv_gather_p1(bool enabled) {
+  // Relaxed, as set_qmv_mma: the host orders the store before the calls.
+  qmv_gather_p1_flag.store(enabled, std::memory_order_relaxed);
 }
 
 } // namespace metal

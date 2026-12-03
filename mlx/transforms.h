@@ -23,6 +23,37 @@ void eval(Arrays&&... outputs) {
   eval(std::vector<array>{std::forward<Arrays>(outputs)...});
 }
 
+// The launch-level eval order (numen-tech/gemma4-qat#2311): off by default.
+//
+// eval() and async_eval() build their tape breadth first from the outputs, so
+// an array is evaluated as many graph nodes before the outputs as its longest
+// path to them is long. Nodes that only share a buffer (reshape, slice,
+// transpose, broadcast, squeeze and their kind) count in that length although
+// the GPU never sees them, so two chains of the same number of kernel launches
+// are interleaved out of step when one holds more such nodes. On Metal a launch
+// that reads what an earlier launch of the same barrier epoch wrote starts a
+// new epoch (a memory barrier), and what the GPU spends on a graph of small
+// kernels is mostly epochs: the out-of-step order costs epochs a level order
+// does not.
+//
+// Under set_eval_level_order(true), or MLX_EVAL_LEVEL_ORDER=1 (the variable,
+// when set, decides alone), the tape is put in the order of each array's
+// longest path to the outputs counted in launching nodes only (a stable sort
+// of the breadth-first tape, so it is still an order every array's inputs
+// precede it in). It changes which launches share an epoch and nothing a
+// launch computes. Read once per eval, when the tape is built. Version:
+// kEvalLevelOrderVersion.
+constexpr int kEvalLevelOrderVersion = 1;
+
+// The version of the eval back-pressure switch (numen-tech/gemma4-qat#2311),
+// 0 if a build carries none. 1: MLX_MAX_ACTIVE_TASKS, read once at the first
+// eval, replaces the 10 GPU tasks in flight above which eval commits the open
+// streams and waits for one to complete (env::max_active_tasks, utils.h).
+// Unset, nothing changes.
+constexpr int kMaxActiveTasksEnvVersion = 1;
+MLX_API void set_eval_level_order(bool enabled);
+MLX_API bool eval_level_order();
+
 /**
  *  Computes the output and vector-Jacobian product (VJP) of a function.
  *

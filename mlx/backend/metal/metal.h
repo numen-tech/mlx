@@ -38,6 +38,13 @@ struct Counters {
   uint64_t commits;
   uint64_t syncs;
   uint64_t waits;
+  // Memory barriers the command encoders inserted between dispatches (a
+  // dispatch that reads or overwrites what an earlier one of the same encoder
+  // touched since the last barrier), and compute command encoders begun. The
+  // two together count the points where the GPU must finish what came before:
+  // the dependency depth of the encoded work.
+  uint64_t barriers{0};
+  uint64_t encoders{0};
 };
 MLX_API Counters counters();
 MLX_API void reset();
@@ -96,5 +103,17 @@ MLX_API bool sdpa_d512_prefill();
 // it. A no-op without the Metal backend. Version: kQuantizedRowStrideVersion
 // (device.h).
 MLX_API void set_quantized_row_stride(bool enabled);
+
+// The one-pack gather_qmv route (numen-tech/gemma4-qat#2311): off by default.
+// set_qmv_gather_p1(true) turns it on for the process, as MLX_QMV_GATHER_P1=1
+// does (the variable, when set, decides alone). A gather_qmm call on the
+// matrix-vector path (transposed, fewer vectors than the qmv batch limit) in
+// an fp mode (mxfp4, nvfp4, mxfp8) whose K misses the fast kernel's alignment
+// and whose output size is a multiple of 8 then runs fp_gather_qmv_p1 in place
+// of fp_gather_qmv: the same sums in the same order, so the same bits, with
+// one unguarded pack read per lane and block where fp_gather_qmv reads its
+// last block through clamped loads. A no-op without the Metal backend.
+// Version: kQmvGatherP1Version (device.h).
+MLX_API void set_qmv_gather_p1(bool enabled);
 
 } // namespace mlx::core::metal

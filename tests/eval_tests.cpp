@@ -1,5 +1,9 @@
 // Copyright © 2023 Apple Inc.
 
+#include <cstdlib>
+#include <random>
+#include <vector>
+
 #include "doctest/doctest.h"
 
 #include "mlx/mlx.h"
@@ -90,4 +94,98 @@ TEST_CASE("test eval graph retention when not tracing") {
   CHECK(z.is_available());
   CHECK(!a.has_primitive());
   CHECK(a.is_available());
+}
+
+TEST_CASE("test the eval back-pressure limit") {
+  // MLX_MAX_ACTIVE_TASKS is read once: 10 when unset, never under 1.
+  const char* v = std::getenv("MLX_MAX_ACTIVE_TASKS");
+  if (v == nullptr) {
+    CHECK_EQ(env::max_active_tasks(), 10);
+  } else {
+    CHECK_GE(env::max_active_tasks(), 1);
+  }
+  CHECK_EQ(kMaxActiveTasksEnvVersion, 1);
+
+  // More evals in flight than any limit: every value still arrives.
+  std::vector<array> outs;
+  auto x = ones({64, 64});
+  for (int i = 0; i < 64; ++i) {
+    x = add(x, array(1.0f));
+    async_eval(x);
+    outs.push_back(x);
+  }
+  eval(outs);
+  CHECK(array_equal(outs.back(), full({64, 64}, 65.0f)).item<bool>());
+}
+
+TEST_CASE("test the eval level order evaluates the same values") {
+  if (std::getenv("MLX_EVAL_LEVEL_ORDER") != nullptr) {
+    return;
+  }
+  // Random graphs of launching nodes, buffer-sharing nodes and a two-output
+  // node, some wider than the breadth-first width limit (the depth-first
+  // excursion), evaluated in both orders.
+  auto build = [](unsigned seed) {
+    std::mt19937 rng(seed);
+    auto pick = [&rng](int n) {
+      return static_cast<int>(rng() % static_cast<unsigned>(n));
+    };
+    std::vector<array> pool;
+    for (int i = 0; i < 4; ++i) {
+      pool.push_back(
+          reshape(arange(24.0f) * static_cast<float>(i + 1) * 0.01f, {4, 6}));
+    }
+    int n = 20 + pick(100);
+    for (int i = 0; i < n; ++i) {
+      auto a = pool[pick(static_cast<int>(pool.size()))];
+      auto b = pool[pick(static_cast<int>(pool.size()))];
+      switch (pick(8)) {
+        case 0:
+          pool.push_back(sin(a));
+          break;
+        case 1:
+          pool.push_back(add(a, b));
+          break;
+        case 2:
+          pool.push_back(reshape(reshape(a, {24}), {4, 6}));
+          break;
+        case 3:
+          pool.push_back(squeeze(expand_dims(a, 0), 0));
+          break;
+        case 4:
+          pool.push_back(transpose(transpose(multiply(a, b))));
+          break;
+        case 5: {
+          auto parts = split(a, 2, 1);
+          pool.push_back(concatenate({parts[1], parts[0]}, 1));
+          break;
+        }
+        case 6:
+          pool.push_back(stop_gradient(cos(a)));
+          break;
+        default:
+          pool.push_back(slice(concatenate({a, b}, 0), {0, 0}, {4, 6}));
+          break;
+      }
+    }
+    // Every array is an input of the output: far wider than the width limit.
+    auto out = pool[0];
+    for (size_t i = 1; i < pool.size(); ++i) {
+      out = add(out, pool[i]);
+    }
+    return std::vector<array>{out, pool.back(), pool[pool.size() / 2]};
+  };
+
+  for (unsigned seed = 0; seed < 40; ++seed) {
+    auto off = build(seed);
+    set_eval_level_order(false);
+    eval(off);
+    auto on = build(seed);
+    set_eval_level_order(true);
+    eval(on);
+    set_eval_level_order(false);
+    for (size_t i = 0; i < on.size(); ++i) {
+      CHECK(array_equal(on[i], off[i]).item<bool>());
+    }
+  }
 }
