@@ -18,7 +18,11 @@ child process with the route forced, and compare:
   matmuls past 64 rows, attention without a vector kernel for its head dim)
   raise RuntimeError starting with "[mlx:unsupported-gpu-family]";
 * with MLX_LOG_KERNEL_LOAD=1 every kernel the forced route builds is reported
-  with mma=0.
+  with mma=0;
+* unmasked attention with a query of 65 rows or more runs on the SIMT kernels
+  (sdpa_simt, gemma4-qat#2821) and agrees with sdpa_vector and the normal
+  route, while masked, causal and shorter attention (the text stack's prefill
+  windows and decode) loads no sdpa_simt kernel.
 """
 
 import json
@@ -340,8 +344,105 @@ def _minicpm_cases():
     return cases
 
 
+def _sdpa_array(r, shape, dtype):
+    return mx.array(r.standard_normal(shape).astype(np.float32)).astype(dtype)
+
+
+def _sdpa_simt_cases():
+    """Unmasked attention with a query of 65 rows or more: the forced route runs it on
+    the SIMT kernels (sdpa_simt, gemma4-qat#2821). One row per case: name, dtype,
+    batch, query heads, KV heads, query rows, keys, head dim, value dim."""
+    table = [
+        ("threshold", mx.float16, 1, 4, 4, 65, 65, 64, 64),
+        ("tower", mx.float16, 1, 12, 12, 200, 200, 64, 64),
+        ("ragged", mx.float16, 1, 3, 3, 97, 131, 64, 64),
+        ("more_keys", mx.float16, 1, 2, 2, 70, 1000, 64, 64),
+        ("gqa4_d256", mx.float16, 1, 8, 2, 100, 300, 256, 256),
+        ("batch2_d128", mx.float16, 2, 4, 4, 80, 90, 128, 128),
+        ("asym_96_64", mx.float16, 1, 4, 4, 96, 96, 96, 64),
+        ("d512", mx.float16, 1, 2, 2, 72, 80, 512, 512),
+        ("bf16_tower", mx.bfloat16, 1, 4, 4, 130, 130, 64, 64),
+        ("f32_tower", mx.float32, 1, 4, 4, 130, 130, 64, 64),
+        # 3,000 keys: the default 32 MB scores buffer holds 2,784 rows of them, so
+        # the query runs as a chunk of 2,784 rows and one of 216 (a partial tile).
+        ("chunked", mx.float16, 1, 2, 2, 3000, 3000, 64, 64),
+    ]
+    cases = []
+    for name, dtype, B, H, Hk, qL, kL, D, Dv in table:
+
+        def run(dtype=dtype, B=B, H=H, Hk=Hk, qL=qL, kL=kL, D=D, Dv=Dv):
+            r = _rng(qL * 131 + kL * 7 + D + H)
+            q = _sdpa_array(r, (B, H, qL, D), dtype)
+            k = _sdpa_array(r, (B, Hk, kL, D), dtype)
+            v = _sdpa_array(r, (B, Hk, kL, Dv), dtype)
+            return mx.fast.scaled_dot_product_attention(q, k, v, scale=D**-0.5)
+
+        cases.append((f"sdpa_simt_{name}", run))
+
+    def transposed():
+        # Query, keys and values arrive as transposed views, as a model that splits
+        # heads with a reshape and a transpose hands them over.
+        r = _rng(77)
+        q = _sdpa_array(r, (1, 150, 6, 64), mx.float16).transpose(0, 2, 1, 3)
+        k = _sdpa_array(r, (1, 150, 6, 64), mx.float16).transpose(0, 2, 1, 3)
+        v = _sdpa_array(r, (1, 150, 6, 64), mx.float16).transpose(0, 2, 1, 3)
+        return mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125)
+
+    cases.append(("sdpa_simt_transposed", transposed))
+    return cases
+
+
+def _sdpa_not_simt_cases():
+    """Attention the SIMT kernels must not take on the forced route: a mask of any
+    kind, a causal flag, or fewer than 65 query rows (the text stack's 32-row prefill
+    windows and one-row decode). These stay on sdpa_vector."""
+    cases = []
+
+    def case(name, qL, kL, mask_kind, D=64, H=4, Hk=4):
+        def run():
+            r = _rng(qL * 17 + kL + D)
+            q = _sdpa_array(r, (1, H, qL, D), mx.float16)
+            k = _sdpa_array(r, (1, Hk, kL, D), mx.float16)
+            v = _sdpa_array(r, (1, Hk, kL, D), mx.float16)
+            if mask_kind == "causal":
+                mask = "causal"
+            elif mask_kind == "bool":
+                i = np.arange(qL)[:, None] + (kL - qL)
+                mask = mx.array(np.arange(kL)[None, :] <= i)
+            elif mask_kind == "float":
+                i = np.arange(qL)[:, None] + (kL - qL)
+                mask = mx.array(
+                    np.where(np.arange(kL)[None, :] <= i, 0.0, -np.inf).astype(np.float32)
+                ).astype(mx.float16)
+            else:
+                mask = None
+            return mx.fast.scaled_dot_product_attention(q, k, v, scale=D**-0.5, mask=mask)
+
+        cases.append((f"sdpa_notsimt_{name}", run))
+
+    case("causal_long", 200, 200, "causal")
+    case("bool_long", 200, 300, "bool")
+    case("float_long", 200, 300, "float")
+    case("unmasked_64", 64, 200, "none")
+    case("unmasked_32", 32, 500, "none")
+    case("unmasked_17", 17, 17, "none")
+    case("decode_1", 1, 700, "none")
+    # The text stacks the route serves: a 32-row causal prefill window and a
+    # one-row decode step at head dim 256 with 2 KV heads.
+    case("text_prefill_window", 32, 1024, "causal", D=256, H=8, Hk=2)
+    case("text_decode", 1, 1024, "none", D=256, H=8, Hk=2)
+    return cases
+
+
 def all_cases():
-    return _quantized_cases() + _sdpa_cases() + _other_cases() + _minicpm_cases()
+    return (
+        _quantized_cases()
+        + _sdpa_cases()
+        + _other_cases()
+        + _minicpm_cases()
+        + _sdpa_simt_cases()
+        + _sdpa_not_simt_cases()
+    )
 
 
 def _error_cases():
@@ -416,6 +517,14 @@ def _error_cases():
 
     cases.append(("sdpa_head_dim_80", sdpa_head_dim_without_a_vector_kernel))
 
+    def sdpa_long_unmasked_head_dim_80():
+        # The SIMT kernels take any head dim, but the route admits only the head dims
+        # sdpa_vector has, so a long unmasked query changes nothing here.
+        q = mx.random.normal((1, 2, 100, 80)).astype(mx.float16)
+        mx.eval(mx.fast.scaled_dot_product_attention(q, q, q, scale=1.0))
+
+    cases.append(("sdpa_long_unmasked_head_dim_80", sdpa_long_unmasked_head_dim_80))
+
     def conv2d():
         x = mx.ones((1, 32, 32, 16), dtype=mx.float16)
         w = mx.ones((32, 3, 3, 16), dtype=mx.float16)
@@ -427,8 +536,9 @@ def _error_cases():
 
 def _child(mode, out_dir):
     """Runs in a child with MLX_FORCE_GPU_FAMILY=apple6."""
-    if mode == "results":
-        for name, thunk in all_cases():
+    if mode in ("results", "simt", "notsimt"):
+        cases = {"results": all_cases, "simt": _sdpa_simt_cases, "notsimt": _sdpa_not_simt_cases}
+        for name, thunk in cases[mode]():
             out = thunk()
             mx.eval(out)
             np.save(os.path.join(out_dir, name + ".npy"), np.array(out.astype(mx.float32)))
@@ -447,7 +557,7 @@ def _child(mode, out_dir):
 
 
 def _run_child(mode, out_dir, **extra_env):
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MLX_APPLE6_SDPA_SIMT")}
     env["MLX_FORCE_GPU_FAMILY"] = "apple6"
     env.update(extra_env)
     return subprocess.run(
@@ -503,6 +613,90 @@ class TestApple6Route(mlx_tests.MLXTestCase):
             self.assertGreater(len(loaded), 20)
             mma = [line for line in loaded if line.endswith(" mma=1")]
             self.assertEqual(mma, [])
+
+    @staticmethod
+    def _loaded_kernels(done):
+        return [
+            line.split()[1]
+            for line in done.stderr.splitlines()
+            if line.startswith("[mlx:kernel-load] ")
+        ]
+
+    def test_long_unmasked_attention_takes_the_simt_kernels(self):
+        with tempfile.TemporaryDirectory() as d:
+            done = _run_child("simt", d, MLX_LOG_KERNEL_LOAD="1")
+            self.assertEqual(done.returncode, 0, done.stderr[-4000:])
+        loaded = self._loaded_kernels(done)
+        attention = sorted(name for name in loaded if name.startswith("sdpa_"))
+        self.assertEqual(
+            attention,
+            sorted(
+                [f"sdpa_simt_{part}_{t}" for part in ("qk", "pv") for t in ("float16_t", "bfloat16_t", "float")]
+                + ["sdpa_simt_softmax"]
+            ),
+        )
+
+    def test_masked_causal_and_short_attention_stays_on_sdpa_vector(self):
+        # The text stack's prefill windows and decode steps are in this set: nothing
+        # in it may reach the SIMT kernels.
+        with tempfile.TemporaryDirectory() as d:
+            done = _run_child("notsimt", d, MLX_LOG_KERNEL_LOAD="1")
+            self.assertEqual(done.returncode, 0, done.stderr[-4000:])
+        attention = [name for name in self._loaded_kernels(done) if name.startswith("sdpa_")]
+        self.assertGreater(len(attention), 0)
+        self.assertEqual([name for name in attention if not name.startswith("sdpa_vector_")], [])
+
+    def test_simt_kernels_match_sdpa_vector(self):
+        # Same route, the SIMT kernels on against off (MLX_APPLE6_SDPA_SIMT=0 puts the
+        # long queries back on sdpa_vector): both accumulate in fp32 and cast once.
+        with tempfile.TemporaryDirectory() as on, tempfile.TemporaryDirectory() as off:
+            done = _run_child("simt", on)
+            self.assertEqual(done.returncode, 0, done.stderr[-4000:])
+            done = _run_child("simt", off, MLX_APPLE6_SDPA_SIMT="0", MLX_LOG_KERNEL_LOAD="1")
+            self.assertEqual(done.returncode, 0, done.stderr[-4000:])
+            self.assertEqual(
+                [name for name in self._loaded_kernels(done) if name.startswith("sdpa_simt")], []
+            )
+            for name, _ in _sdpa_simt_cases():
+                with self.subTest(case=name):
+                    got = np.load(os.path.join(on, name + ".npy"))
+                    expect = np.load(os.path.join(off, name + ".npy"))
+                    scale = max(float(np.abs(expect).max()), 1e-6)
+                    err = float(np.abs(got - expect).max()) / scale
+                    tol = 2e-2 if "_bf16_" in name else 4e-3
+                    self.assertLess(err, tol, f"{name}: max abs error / max |expect| = {err}")
+
+    def test_simt_row_threshold_and_scratch_bound_do_not_change_results(self):
+        # The threshold lowered to its floor (9 rows) sends the 32- and 64-row unmasked
+        # 17-, 32- and 64-row unmasked cases through the SIMT kernels too, and a 1 MB
+        # scores buffer splits the long ones into more chunks (87 rows of 3,000 keys,
+        # so 64 at a time); the results stay those of the normal route.
+        with tempfile.TemporaryDirectory() as d:
+            done = _run_child(
+                "results",
+                d,
+                MLX_APPLE6_SDPA_SIMT_MIN_Q="9",
+                MLX_APPLE6_SDPA_SIMT_SCRATCH_MB="1",
+            )
+            self.assertEqual(done.returncode, 0, done.stderr[-4000:])
+            for name, thunk in _sdpa_simt_cases() + _sdpa_not_simt_cases() + _sdpa_cases():
+                with self.subTest(case=name):
+                    expect = np.array(thunk().astype(mx.float32))
+                    got = np.load(os.path.join(d, name + ".npy"))
+                    scale = max(float(np.abs(expect).max()), 1e-6)
+                    err = float(np.abs(got - expect).max()) / scale
+                    tol = 2e-2 if "_bf16_" in name else 4e-3
+                    self.assertLess(err, tol, f"{name}: max abs error / max |expect| = {err}")
+
+    def test_simt_row_threshold_is_read(self):
+        # The same cases that load no SIMT kernel by default reach them once the
+        # threshold is lowered (the unmasked 17-, 32- and 64-row ones).
+        with tempfile.TemporaryDirectory() as d:
+            done = _run_child(
+                "notsimt", d, MLX_APPLE6_SDPA_SIMT_MIN_Q="9", MLX_LOG_KERNEL_LOAD="1"
+            )
+            self.assertEqual(done.returncode, 0, done.stderr[-4000:])
+        self.assertIn("sdpa_simt_qk_float16_t", self._loaded_kernels(done))
 
     def test_normal_route_is_unchanged_on_this_gpu(self):
         # Without the override a GPU of family Apple7+ keeps its kernels: a 33-row

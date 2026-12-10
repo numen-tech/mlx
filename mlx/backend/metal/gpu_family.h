@@ -18,7 +18,8 @@
 //     GEMM (affine_qgemm_simt, numen-tech/gemma4-qat#991) and the rest of at
 //     most 8 rows to the MMA-free qmv / qmv_wide kernels, dense matmuls of at
 //     most 64 rows to gemv / gemv_wide, and full attention of any query length
-//     to sdpa_vector (see kApple6RouteVersion for the shapes per version), and
+//     to sdpa_vector, or to sdpa_simt for a long unmasked query (see
+//     kApple6RouteVersion for the shapes per version), and
 //   * throws UnsupportedGPUFamilyError, before the compiler is reached, from
 //     every dispatch that would still need an MMA kernel (other quantization
 //     modes and widths past 8 rows, dense matmuls past 64 rows, attention
@@ -43,7 +44,12 @@ namespace mlx::core::metal {
 //      GEMM (affine_qgemm_simt), full attention of any query length through
 //      sdpa_vector (never the 2-pass kernel), dense matmul of up to 64 rows
 //      (numen-tech/gemma4-qat#991).
-inline constexpr int kApple6RouteVersion = 2;
+//   3: the same shapes; unmasked full attention of 65 query rows or more runs
+//      on the SIMT kernels (sdpa_simt) in place of sdpa_vector, about 11x
+//      faster on an A13 at 2,160 rows (numen-tech/gemma4-qat#2821). A caller
+//      that needs long-query attention to be usable (a vision tower) gates on
+//      this.
+inline constexpr int kApple6RouteVersion = 3;
 
 // The exception message starts with this prefix, so a caller that only sees the
 // message (mlx-c hands the Swift/Python side a string) can still recognize it.

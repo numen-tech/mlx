@@ -1,6 +1,7 @@
 // Copyright © 2024-26 Apple Inc.
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <sstream>
 
 #include "mlx/backend/common/compiled.h"
@@ -775,6 +776,143 @@ void sdpa_vector(
 
   // Launch
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+}
+
+// Apple6 attention for long, unmasked queries (sdpa_simt, numen-tech/
+// gemma4-qat#2821): scores = scale * Q K^T, a row softmax and P V as SIMT
+// kernels (kernels/sdpa_simt.h), in place of one sdpa_vector threadgroup per
+// query row. Apple6 only, and only for a query of 65 rows or more with no mask,
+// no causal flag, no sinks and no logsumexp output; every other call (the text
+// prefill windows, decode) stays on sdpa_vector. MLX_APPLE6_SDPA_SIMT=0
+// disables it (same binary A/B); MLX_APPLE6_SDPA_SIMT_MIN_Q (default 65, at
+// least 9) is the shortest query that takes it; MLX_APPLE6_SDPA_SIMT_SCRATCH_MB
+// (default 32, 1 to 1024) bounds the fp32 scores buffer of one call. All three
+// are read on every call.
+
+// Whether the Apple6 route takes this call through sdpa_simt. The shapes are
+// checked here again, not only where the op is built: a compiled function
+// replayed with other shapes reaches eval_gpu without those checks, and the
+// kernels index every operand by these extents (as uint, hence the 2^32
+// element limit).
+inline bool sdpa_simt_shape(
+    const array& q,
+    const array& k,
+    const array& v,
+    const array& out,
+    bool has_arr_mask,
+    bool do_causal,
+    bool has_sinks,
+    bool output_logsumexp) {
+  if (has_arr_mask || do_causal || has_sinks || output_logsumexp ||
+      env::get_var("MLX_APPLE6_SDPA_SIMT", 1) == 0 ||
+      q.shape(2) <
+          std::max(9, env::get_var("MLX_APPLE6_SDPA_SIMT_MIN_Q", 65))) {
+    return false;
+  }
+  const Dtype t = q.dtype();
+  constexpr size_t max_elements = std::numeric_limits<uint32_t>::max();
+  return (t == float16 || t == bfloat16 || t == float32) && k.dtype() == t &&
+      v.dtype() == t && out.dtype() == t && k.size() > 0 &&
+      q.shape(0) == k.shape(0) && k.shape(0) == v.shape(0) &&
+      k.shape(1) == v.shape(1) && q.shape(1) % k.shape(1) == 0 &&
+      k.shape(2) == v.shape(2) && q.shape(3) == k.shape(3) &&
+      out.shape() == Shape{q.shape(0), q.shape(1), q.shape(2), v.shape(3)} &&
+      q.size() <= max_elements && k.size() <= max_elements &&
+      v.size() <= max_elements && out.size() <= max_elements;
+}
+
+// q [B, H, L, D], k [B, Hk, N, D], v [B, Hk, N, Dv] and out [B, H, L, Dv] are
+// row-contiguous. The scores of at most `rows` query rows of one head live in
+// one fp32 scratch buffer at a time, so the buffer stays within the budget
+// (or one row of scores, if that is larger) whatever L is; it is reused chunk
+// after chunk, which the encoder's barriers keep in order.
+void sdpa_simt(
+    const Stream& s,
+    metal::Device& d,
+    const array& q,
+    const array& k,
+    const array& v,
+    array& out,
+    float scale) {
+  constexpr int bm = 32;
+  constexpr int bn = 64;
+  const int B = q.shape(0);
+  const int H = q.shape(1);
+  const int Hk = k.shape(1);
+  const int L = q.shape(2);
+  const int D = q.shape(3);
+  const int N = k.shape(2);
+  const int Dv = v.shape(3);
+  const int gqa = H / Hk;
+  const int64_t isz = q.itemsize();
+
+  // Whole 32-row tiles when the budget holds one, fewer rows (one at least)
+  // when the keys are too many for that.
+  const int64_t budget =
+      int64_t(
+          std::clamp(
+              env::get_var("MLX_APPLE6_SDPA_SIMT_SCRATCH_MB", 32), 1, 1024))
+      << 20;
+  const int64_t fit = budget / (int64_t(sizeof(float)) * N);
+  const int rows =
+      int(std::clamp<int64_t>(fit >= bm ? fit / bm * bm : fit, 1, L));
+
+  array scores({rows, N}, float32, nullptr, {});
+  scores.set_data(allocator::malloc(scores.nbytes()));
+
+  const std::string type_string = get_type_string(q.dtype());
+  auto qk = d.get_kernel("sdpa_simt_qk_" + type_string);
+  auto sm = d.get_kernel("sdpa_simt_softmax");
+  auto pv = d.get_kernel("sdpa_simt_pv_" + type_string);
+  const MTL::Size gemm_group(128, 1, 1);
+  const MTL::Size softmax_group(32, 1, 1);
+  check_kernel_threadgroup_size(qk, gemm_group, "sdpa_simt_qk");
+  check_kernel_threadgroup_size(sm, softmax_group, "sdpa_simt_softmax");
+  check_kernel_threadgroup_size(pv, gemm_group, "sdpa_simt_pv");
+
+  auto& enc = metal::get_command_encoder(s);
+  const float one = 1.0f;
+  for (int b = 0; b < B; b++) {
+    for (int h = 0; h < H; h++) {
+      const int64_t head = int64_t(b) * H + h;
+      const int64_t kv_head = int64_t(b) * Hk + h / gqa;
+      const int64_t k_off = kv_head * N * D * isz;
+      const int64_t v_off = kv_head * N * Dv * isz;
+      for (int l0 = 0; l0 < L; l0 += rows) {
+        const int M = std::min(rows, L - l0);
+        const int64_t q_off = (head * L + l0) * D * isz;
+        const int64_t o_off = (head * L + l0) * Dv * isz;
+
+        enc.set_compute_pipeline_state(qk);
+        enc.set_input_array(q, 0, q_off);
+        enc.set_input_array(k, 1, k_off);
+        enc.set_output_array(scores, 2);
+        enc.set_bytes(D, 3);
+        enc.set_bytes(N, 4);
+        enc.set_bytes(M, 5);
+        enc.set_bytes(scale, 6);
+        enc.dispatch_threadgroups(
+            MTL::Size((N + bn - 1) / bn, (M + bm - 1) / bm, 1), gemm_group);
+
+        enc.set_compute_pipeline_state(sm);
+        enc.set_output_array(scores, 0);
+        enc.set_bytes(N, 1);
+        enc.dispatch_threadgroups(MTL::Size(1, M, 1), softmax_group);
+
+        enc.set_compute_pipeline_state(pv);
+        enc.set_input_array(scores, 0);
+        enc.set_input_array(v, 1, v_off);
+        enc.set_output_array(out, 2, o_off);
+        enc.set_bytes(N, 3);
+        enc.set_bytes(Dv, 4);
+        enc.set_bytes(M, 5);
+        enc.set_bytes(one, 6);
+        enc.dispatch_threadgroups(
+            MTL::Size((Dv + bn - 1) / bn, (M + bm - 1) / bm, 1), gemm_group);
+      }
+    }
+  }
+  enc.add_temporary(std::move(scores));
 }
 
 void sdpa_vector_2pass(
@@ -1593,9 +1731,30 @@ void ScaledDotProductAttention::eval_gpu(
   }
   bool has_arr_mask = inputs.size() > (3 + has_sinks_);
 
+  // Apple6, a long unmasked query: the SIMT kernels (gemma4-qat#2821).
+  if (d.is_apple6() &&
+      sdpa_simt_shape(
+          q_pre,
+          k_pre,
+          v_pre,
+          o,
+          has_arr_mask,
+          do_causal_,
+          has_sinks_,
+          outputs.size() > 1)) {
+    auto row_contiguous = [](const array& arr) {
+      return arr.flags().row_contiguous;
+    };
+    const auto& q = copy_unless(row_contiguous, q_pre);
+    const auto& k = copy_unless(row_contiguous, k_pre);
+    const auto& v = copy_unless(row_contiguous, v_pre);
+    o.set_data(allocator::malloc(o.nbytes()));
+    sdpa_simt(s, d, q, k, v, o, scale_);
+  }
+
   // We are in vector mode ie single query (Apple6: every query length,
   // gemma4-qat#991)
-  if (q_pre.shape(2) <= 8 || d.is_apple6()) {
+  else if (q_pre.shape(2) <= 8 || d.is_apple6()) {
     if (outputs.size() > 1) {
       throw std::runtime_error(
           "[scaled_dot_product_attention] the vector kernels do not produce a "

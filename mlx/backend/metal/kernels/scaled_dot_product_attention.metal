@@ -4,6 +4,7 @@
 #include "mlx/backend/metal/kernels/utils.h"
 #include "mlx/backend/metal/kernels/sdpa_blocked.h"
 #include "mlx/backend/metal/kernels/sdpa_vector.h"
+#include "mlx/backend/metal/kernels/sdpa_simt.h"
 
 using namespace metal;
 
@@ -92,4 +93,18 @@ instantiate_sdpa_vector_heads(float16_t)
 instantiate_sdpa_vector_tk1(bfloat16_t, 256)
 instantiate_sdpa_vector_tk1(float, 192)
 instantiate_sdpa_vector_tk1(float, 256)
+
+// Apple6 long-query attention (gemma4-qat#2821): the two SIMT GEMMs per type;
+// sdpa_simt_softmax is not a template and needs no instantiation.
+#define instantiate_sdpa_simt(type)                                    \
+  instantiate_kernel(                                                  \
+      "sdpa_simt_qk_" #type,                                           \
+      sdpa_simt_gemm, type, type, float, 32, 64, 32, 4, 4, false)      \
+  instantiate_kernel(                                                  \
+      "sdpa_simt_pv_" #type,                                           \
+      sdpa_simt_gemm, float, type, type, 32, 64, 32, 4, 4, true)
+
+instantiate_sdpa_simt(float)
+instantiate_sdpa_simt(bfloat16_t)
+instantiate_sdpa_simt(float16_t)
 // clang-format on
