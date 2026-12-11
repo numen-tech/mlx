@@ -77,6 +77,9 @@ TEST_CASE("test apple6 MMA-free kernel names are allowed") {
       // Attention, dense vector products, conv, recurrence, the rest.
       "sdpa_vector_float16_t_256_256_boolmask_qnt_nc_nosinks",
       "sdpa_vector_2pass_1_float16_t_256_256",
+      "sdpa_simt_qk_float16_t",
+      "sdpa_simt_pv_bfloat16_t",
+      "sdpa_simt_softmax",
       "sdpa_blocked_causal_mask_float16",
       "gemv_float16_bm1_bn8_sm1_sn32_tm4_tn4_nc0_axpby0",
       "gemv_wide_float16_nv5_kl32_nc0_axpby0",
@@ -110,8 +113,9 @@ TEST_CASE("test apple6 typed error carries the prefix") {
 
 TEST_CASE("test apple6 route version is published") {
   // Downstream packages gate their A13 allowlist on this being >= 1, and the
-  // wider prefill window (SIMT GEMM, any-length sdpa_vector) on >= 2.
-  CHECK(kApple6RouteVersion >= 2);
+  // wider prefill window (SIMT GEMM, any-length sdpa_vector) on >= 2, and
+  // long-query attention being usable (sdpa_simt) on >= 3.
+  CHECK(kApple6RouteVersion >= 3);
 }
 
 // MLX_DISABLE_NAX (numen-tech/gemma4-qat#1085): the kill switch for a GPU
