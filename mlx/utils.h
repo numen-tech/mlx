@@ -204,15 +204,19 @@ inline int max_active_tasks() {
   return max_active_tasks_;
 }
 
-// config::get for a default that depends on the call. config::get stores the
-// first value it returns, default included, so a default computed from the
-// call's arguments would be the first call's for the rest of the process
-// (ml-explore/mlx#4647 as of v0.32.5). This stores a sentinel instead and
-// applies the default on each call; a value set through the config or the
-// environment still wins.
-inline int get_config_or(const char* name, int call_default) {
+// A switch whose default depends on the call, or that a host flips between
+// calls: the environment, read on every call, then a value set through the
+// config module, then `call_default`. config::get alone fits neither: it
+// stores the first value it returns, the default or the environment's, for the
+// rest of the process (ml-explore/mlx#4647 as of v0.32.5), so here it is only
+// asked with a sentinel, and only while the environment does not name the
+// switch.
+inline int get_env_or_config(const char* name, int call_default) {
   constexpr int unset = std::numeric_limits<int>::min();
-  int value = config::get(name, unset);
+  int value = get_var(name, unset);
+  if (value == unset) {
+    value = config::get(name, unset);
+  }
   return value == unset ? call_default : value;
 }
 

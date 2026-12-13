@@ -1,0 +1,268 @@
+# Copyright © 2026 Apple Inc.
+
+# The upstream routes the fork carries off by default (kUpstreamRoutesVersion,
+# numen-tech/gemma4-qat#1696): each test proves by the kernel trace that the
+# default call keeps the fork's route and that the switch takes upstream's, and
+# checks the switched result against a float32 reference.
+
+import os
+import subprocess
+import sys
+import textwrap
+import unittest
+from contextlib import contextmanager
+
+import mlx.core as mx
+import mlx_tests
+
+
+@contextmanager
+def env(name, value):
+    old = os.environ.get(name)
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = old
+
+
+def traced(fn):
+    mx.metal._kernel_trace_start()
+    try:
+        out = fn()
+        mx.eval(out)
+    finally:
+        names = mx.metal._kernel_trace_stop()
+    return out, names
+
+
+def rel_err(got, expected):
+    got = got.astype(mx.float32)
+    expected = expected.astype(mx.float32)
+    return (mx.abs(got - expected).max() / mx.abs(expected).max()).item()
+
+
+@unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+class TestUpstreamRoutes(mlx_tests.MLXTestCase):
+    def setUp(self):
+        super().setUp()
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Covers GPU kernels only")
+        self.apple6 = os.environ.get("MLX_FORCE_GPU_FAMILY") == "apple6"
+        if self.apple6:
+            self.skipTest("Apple6 takes none of these routes")
+        self.nax = mx.metal.is_nax_available()
+        arch = mx.metal.device_info()["architecture"]
+        self.ultra = arch.endswith("d")
+
+    def _qmm(self, x, wq, scales, biases=None, **kw):
+        return lambda: mx.quantized_matmul(x, wq, scales, biases, transpose=True, **kw)
+
+    def test_affine_qmv_mma_levels(self):
+        mx.random.seed(0)
+        M, N, K = 8, 2048, 2048
+        w = mx.random.normal((N, K)) * 0.05
+        wq, scales, biases = mx.quantize(w, group_size=64, bits=4)
+        w_hat = mx.dequantize(wq, scales, biases, group_size=64, bits=4)
+        x = (mx.random.normal((M, K)) * 0.5).astype(mx.float16)
+        ref = x.astype(mx.float32) @ w_hat.T
+        s16, b16 = scales.astype(mx.float16), biases.astype(mx.float16)
+        mx.eval(wq, s16, b16, x, ref)
+        call = self._qmm(x, wq, s16, b16, group_size=64, bits=4)
+
+        def took_mma(names):
+            return any("_qmv_mma_" in n or "_qmv_nax_" in n for n in names)
+
+        with env("MLX_QMV_MMA", None):
+            base, names = traced(call)
+            self.assertFalse(took_mma(names), names)
+        with env("MLX_QMV_MMA", "garbage"):
+            _, names = traced(call)
+            self.assertFalse(took_mma(names), names)
+        # Level 1 is the fork's rule: off with NAX and on an Ultra.
+        with env("MLX_QMV_MMA", "1"):
+            out, names = traced(call)
+            self.assertEqual(took_mma(names), not self.nax and not self.ultra, names)
+            self.assertLess(rel_err(out, ref), 2e-3)
+        # Level 2 is upstream's rule: also qmv_nax with NAX (K >= 1024 here).
+        with env("MLX_QMV_MMA", "2"):
+            out, names = traced(call)
+            self.assertEqual(took_mma(names), not self.ultra, names)
+            if self.nax:
+                self.assertTrue(any("_qmv_nax_" in n for n in names), names)
+            self.assertLess(rel_err(out, ref), 2e-3)
+            # The implied-bias factor: the "_ib" twin without NAX, and with NAX
+            # the fork's route, because qmv_nax has no implied-bias form.
+            factor = mx.array(-8.0, dtype=mx.float16)
+            ib_call = self._qmm(x, wq, s16, factor, group_size=64, bits=4)
+            ib_ref_w = mx.dequantize(
+                wq, scales, scales * -8.0, group_size=64, bits=4
+            )
+            ib_ref = x.astype(mx.float32) @ ib_ref_w.T
+            out, names = traced(ib_call)
+            if self.nax or self.ultra:
+                self.assertFalse(took_mma(names), names)
+            else:
+                self.assertTrue(any(n.endswith("_ib") and "_qmv_mma_" in n for n in names), names)
+            self.assertLess(rel_err(out, ib_ref), 2e-3)
+        # The default came back.
+        again, names = traced(call)
+        self.assertFalse(took_mma(names), names)
+        self.assertTrue(mx.array_equal(base, again).item())
+
+    def test_fp_qmv_mma_only_at_level_two(self):
+        mx.random.seed(1)
+        M, N, K = 8, 4096, 4096
+        w = mx.random.normal((N, K)) * 0.05
+        for mode in ("mxfp4", "mxfp8"):
+            wq, scales = mx.quantize(w, mode=mode)
+            w_hat = mx.dequantize(wq, scales, mode=mode)
+            x = (mx.random.normal((M, K)) * 0.5).astype(mx.float16)
+            ref = x.astype(mx.float32) @ w_hat.T
+            mx.eval(wq, scales, x, ref)
+            call = lambda: mx.quantized_matmul(x, wq, scales, transpose=True, mode=mode)
+
+            def took_mma(names):
+                return any("_qmv_mma_" in n or "_qmv_nax_" in n for n in names)
+
+            for value in (None, "1"):
+                with env("MLX_QMV_MMA", value), self.subTest(mode=mode, value=value):
+                    _, names = traced(call)
+                    self.assertFalse(took_mma(names), names)
+            with env("MLX_QMV_MMA", "2"), self.subTest(mode=mode, value="2"):
+                out, names = traced(call)
+                self.assertTrue(took_mma(names), names)
+                self.assertLess(rel_err(out, ref), 3e-2)
+
+    def test_sdpa_split_switch(self):
+        mx.random.seed(2)
+        # 5 query tokens x 8 query heads per KV head = 40 stacked rows.
+        B, Hq, Hk, qL, kL, D = 1, 16, 2, 5, 256, 64
+        q = (mx.random.normal((B, Hq, qL, D)) * 0.3).astype(mx.float16)
+        k = (mx.random.normal((B, Hk, kL, D)) * 0.3).astype(mx.float16)
+        v = (mx.random.normal((B, Hk, kL, D)) * 0.3).astype(mx.float16)
+        scale = D**-0.5
+        q32, k32, v32 = (a.astype(mx.float32) for a in (q, k, v))
+        kr = mx.repeat(k32, Hq // Hk, axis=1)
+        vr = mx.repeat(v32, Hq // Hk, axis=1)
+        ref = mx.softmax((q32 * scale) @ kr.swapaxes(-1, -2), axis=-1) @ vr
+        mx.eval(q, k, v, ref)
+        call = lambda: mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
+
+        def took_split(names):
+            return any("attention_split" in n or "sdpa_split" in n for n in names)
+
+        with env("MLX_SDPA_SPLIT", None):
+            base, names = traced(call)
+            self.assertFalse(took_split(names), names)
+            self.assertLess(rel_err(base, ref), 2e-2)
+        with env("MLX_SDPA_SPLIT", "1"):
+            out, names = traced(call)
+            self.assertTrue(took_split(names), names)
+            self.assertLess(rel_err(out, ref), 2e-2)
+        again, names = traced(call)
+        self.assertFalse(took_split(names), names)
+        self.assertTrue(mx.array_equal(base, again).item())
+
+    def test_qmm_nax_staged_switch(self):
+        if not self.nax:
+            self.skipTest("NAX only")
+        mx.random.seed(3)
+        N, K = 2048, 2048
+        w = mx.random.normal((N, K)) * 0.05
+        wq, scales, biases = mx.quantize(w, group_size=64, bits=4)
+        w_hat = mx.dequantize(wq, scales, biases, group_size=64, bits=4)
+        s16, b16 = scales.astype(mx.float16), biases.astype(mx.float16)
+        mx.eval(wq, s16, b16, w_hat)
+        # 12 rows: under the qmv batch limit (the mid-row route); 64 and 512:
+        # the split-K qmm and the qmm.
+        for M in (12, 64, 512):
+            x = (mx.random.normal((M, K)) * 0.5).astype(mx.float16)
+            ref = x.astype(mx.float32) @ w_hat.T
+            mx.eval(x, ref)
+            call = self._qmm(x, wq, s16, b16, group_size=64, bits=4)
+
+            def staged(names):
+                return any("_qmm_t_nax_" in n and n.endswith("_wn_1") for n in names)
+
+            with env("MLX_QMM_NAX_STAGED", None), self.subTest(M=M, staged=False):
+                base, names = traced(call)
+                self.assertFalse(staged(names), names)
+                self.assertFalse(any("_qmm_t_nax_splitk_" in n for n in names), names)
+            with env("MLX_QMM_NAX_STAGED", "1"), self.subTest(M=M, staged=True):
+                out, names = traced(call)
+                self.assertTrue(staged(names), names)
+                self.assertLess(rel_err(out, ref), 2e-3)
+
+    def test_gated_delta_chunk_default_follows_each_call(self):
+        # The chunk default depends on T. config::get stores the first value it
+        # returns, so with a plain read a one-step first call pinned the
+        # sequential kernel for the rest of the process (v0.32.5). A new
+        # process, so that the one-step call is the first.
+        script = textwrap.dedent(
+            """
+            import mlx.core as mx
+            def run(T):
+                q = mx.random.normal((1, T, 16, 128)).astype(mx.float16) * 0.2
+                v = mx.random.normal((1, T, 16, 128)).astype(mx.float16) * 0.2
+                g = mx.full((1, T, 16), 0.99).astype(mx.float16)
+                b = mx.full((1, T, 16), 0.5).astype(mx.float16)
+                h = mx.zeros((1, 16, 128, 128))
+                mx.eval(q, v, g, b, h)
+                mx.metal._kernel_trace_start()
+                mx.eval(*mx.fast.gated_delta_update(q, q, v, g, b, h))
+                return [n for n in mx.metal._kernel_trace_stop() if "gated_delta" in n]
+            print(run(1), run(16), run(1), sep="|")
+            """
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        one, many, one_again = out.stdout.strip().split("|")
+        self.assertIn("seq_gated_delta", one)
+        self.assertIn("gated_delta_fused", many)
+        self.assertNotIn("seq_gated_delta", many)
+        self.assertIn("seq_gated_delta", one_again)
+
+    def test_d256_mid_rows_keep_generation_19_unfused(self):
+        # ml-explore/mlx#4893's rule is taken (512 to 1,023 causal rows at head
+        # dim 256 run the fused NAX kernel) except on GPU generation 19
+        # (numen-tech/gemma4-qat#1102). The architecture string is read once, so
+        # each generation gets its own process; only a NAX GPU can run this.
+        if not self.nax:
+            self.skipTest("NAX only")
+        script = textwrap.dedent(
+            """
+            import mlx.core as mx
+            q = (mx.random.normal((1, 8, 512, 256)) * 0.3).astype(mx.float16)
+            k = (mx.random.normal((1, 8, 512, 256)) * 0.3).astype(mx.float16)
+            mx.eval(q, k)
+            mx.metal._kernel_trace_start()
+            o = mx.fast.scaled_dot_product_attention(q, k, k, scale=1 / 16, mask="causal")
+            mx.eval(o)
+            names = mx.metal._kernel_trace_stop()
+            print("FUSED" if any(n.startswith("steel_attention") for n in names) else "UNFUSED")
+            """
+        )
+        expected = {"applegpu_g18p": "FUSED", "applegpu_g19p": "UNFUSED", "applegpu_g20p": "FUSED"}
+        for arch, want in expected.items():
+            with self.subTest(arch=arch):
+                e = dict(os.environ, MLX_METAL_GPU_ARCH=arch)
+                e.pop("MLX_DISABLE_NAX", None)
+                e.pop("MLX_METAL_NAX", None)
+                out = subprocess.run(
+                    [sys.executable, "-c", script], env=e, capture_output=True, text=True
+                )
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), want)
+
+
+if __name__ == "__main__":
+    mlx_tests.MLXTestRunner()

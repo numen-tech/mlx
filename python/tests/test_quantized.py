@@ -2428,7 +2428,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
 
     @unittest.skipUnless(mx.metal.is_available(), "GPU dispatch paths")
     def test_implied_bias_matmul_gpu_paths(self):
-        # The remaining GPU dispatch routes: qvm_split_k (non-transposed with a
+        # The remaining GPU dispatch routes: qvm_splitk (non-transposed with a
         # large inner dim), batched qmv / qmm (3-d x; the 0-d factor is never
         # broadcast and its zero batch strides keep it in place), the
         # non-aligned qmv (N % 8 != 0) and a factor given in another dtype.
@@ -2451,13 +2451,13 @@ class TestQuantized(mlx_tests.MLXTestCase):
                         bits,
                     )
 
-            # qvm_split_k: w is (1536, 256), x @ w_hat with inner dim 1536.
+            # qvm_splitk: w is (1536, 256), x @ w_hat with inner dim 1536.
             w = mx.random.normal(shape=(1536, 256), key=k2).astype(dtype)
             w_q, scales, _ = mx.quantize(w, gs, bits)
             full = self.reference_bias(scales, factor)
             for M in [1, 3]:
                 xt = mx.random.normal(shape=(M, 1536), key=k1).astype(dtype)
-                check(xt, w_q, scales, full, False, M=M, path="qvm_split_k")
+                check(xt, w_q, scales, full, False, M=M, path="qvm_splitk")
 
             # Batched: x is (B, M, K) over a 2-d w (broadcast to B); qmv for
             # M = 1, qmv_quad for K = 128, qmm for M = 64.
@@ -4667,10 +4667,12 @@ class TestQuantized(mlx_tests.MLXTestCase):
             "nvfp4_",
             "mxfp4_",
             "mxfp8_",
-            "_nt_",
-            "_nn_",
+            # ml-explore/mlx#4741's names: the orientation and the tensor scale.
+            "_t_1_",
+            "_t_0_",
             "_ib",
-            "_hgs",
+            "_hgs_1",
+            "_hgs_0",
         ):
             self.assertTrue(any(part in n for n in seen), (part, sorted(seen)))
 
@@ -5149,7 +5151,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 rs += self.assert_row_stride(p, vview, False, 64, 8)
                 families.update(map(self.row_stride_family, rs))
         nax = any("_nax_" in f + "_" for f in families)
-        expected = {"qmv_fast", "qvm", "qvm_split_k"}
+        expected = {"qmv_fast", "qvm", "qvm_splitk"}
         expected |= {"qmm_t_nax", "qmm_n_nax"} if nax else {"qmm_t", "qmm_n"}
         if gen >= 15:
             expected.add("qmv_wide_rr")

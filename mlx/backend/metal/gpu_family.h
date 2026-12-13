@@ -83,8 +83,9 @@ inline bool is_mma_kernel_name(std::string_view name) {
     return true;
   }
   // Quantized matrix-matrix products (qmm, split-K qmm, gather qmm) of every
-  // mode; the vector products (qmv, qvm, qmv_quad, qmv_wide, ...) are MMA-free.
-  if (contains("_qmm_") || contains("_gather_qmm_")) {
+  // mode, and qmv_mma; the other vector products (qmv, qvm, qmv_quad,
+  // qmv_wide, ...) are MMA-free.
+  if (contains("_qmm_") || contains("_gather_qmm_") || contains("_qmv_mma_")) {
     return true;
   }
   // The fork's fused chunked gated-delta kernels, and every NAX kernel.

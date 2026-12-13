@@ -86,16 +86,19 @@ bool use_nax_split(const array& q) {
 // ml-explore/mlx#4723's sdpa_split is carried off by default
 // (numen-tech/gemma4-qat#1696): it moves a query of up to 8 tokens off the
 // vector kernels (or the unfused path), which changes the result's low bits.
-// MLX_SDPA_SPLIT=1 takes it; read last, on every call that passes the shape
-// test (no caching). Version: kUpstreamRoutesVersion (device.h).
+// MLX_SDPA_SPLIT=1 takes it. Read when the op is built (has_fused_kernel),
+// last, for a call that passes the shape test (no caching). Version:
+// kUpstreamRoutesVersion (device.h).
 inline bool sdpa_split_enabled() {
   const char* v = std::getenv("MLX_SDPA_SPLIT");
   return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
 // Queries of up to 8 tokens whose heads sharing a KV head stack to more than
-// the vector kernels' 32 rows.
-bool use_split(
+// the vector kernels' 32 rows. No vector kernel serves such a call, so one
+// that reaches eval_gpu was built for the split kernels: eval_gpu asks this,
+// not the switch.
+bool split_shape(
     const array& q,
     const array& k,
     const array& v,
@@ -115,7 +118,28 @@ bool use_split(
   return supported_head_dim && q.shape(2) <= 8 && rows > 32 && rows <= 128 &&
       (use_nax_split(q) || k.shape(1) > 1) && k.shape(2) >= 128 &&
       !has_arr_mask && !has_sinks && window_size <= 0 && !output_logsumexp &&
-      !metal::device(s.device).is_apple6() && sdpa_split_enabled();
+      !metal::device(s.device).is_apple6();
+}
+
+bool use_split(
+    const array& q,
+    const array& k,
+    const array& v,
+    bool has_arr_mask,
+    bool has_sinks,
+    int window_size,
+    bool output_logsumexp,
+    Stream s) {
+  return split_shape(
+             q,
+             k,
+             v,
+             has_arr_mask,
+             has_sinks,
+             window_size,
+             output_logsumexp,
+             s) &&
+      sdpa_split_enabled();
 }
 
 void sdpa_blocked_softmax(const Stream& s, metal::Device& d, array& scores) {
@@ -528,7 +552,8 @@ void sdpa_full_self_attention_metal(
   bool pad_default = qL >= 512 && kL >= 512 && !do_causal_ && !mask && !sinks;
   if ((D == 72 || D == 80) && lse == nullptr && metal::is_nax_available() &&
       (q.dtype() == float16 || q.dtype() == bfloat16) &&
-      env::get_config_or("MLX_SDPA_PAD_HEAD_DIM", pad_default ? 1 : 0) == 1) {
+      env::get_env_or_config("MLX_SDPA_PAD_HEAD_DIM", pad_default ? 1 : 0) ==
+          1) {
     constexpr int pad_to = 96;
     auto& enc = metal::get_command_encoder(s);
     array zero = array(0, q.dtype());
@@ -1470,11 +1495,11 @@ std::tuple<bool, std::string> has_fused_kernel(
     // cost. By default, use it only for one query, GQA factor 8, no array mask
     // and GPU generation 17+; setting MLX_SDPA_D512_MIN_KL lifts the gen gate.
     // These are speed heuristics against the unfused path, which Apple6 cannot
-    // run (steel GEMMs), so they do not apply there (gemma4-qat#991). Read
-    // from the environment on every call (env::get_var), not config::get.
+    // run (steel GEMMs), so they do not apply there (gemma4-qat#991). A host
+    // flips the variable between calls (env::get_env_or_config).
     if (query_head_dim == 512 && !apple6) {
       int env_min_key_sequence_length =
-          env::get_var("MLX_SDPA_D512_MIN_KL", -1);
+          env::get_env_or_config("MLX_SDPA_D512_MIN_KL", -1);
       bool use_default = (env_min_key_sequence_length < 0);
       int min_key_sequence_length =
           use_default ? 1024 : env_min_key_sequence_length;
@@ -2110,8 +2135,8 @@ void ScaledDotProductAttention::eval_gpu(
     sdpa_simt(s, d, q, k, v, o, scale_);
   }
 
-  // Upstream's split kernels, under their switch (use_split).
-  else if (use_split(
+  // Upstream's split kernels: a call built under their switch (split_shape).
+  else if (split_shape(
                q_pre,
                k_pre,
                v_pre,

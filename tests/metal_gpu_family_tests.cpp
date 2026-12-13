@@ -23,16 +23,21 @@ using namespace mlx::core::metal;
 
 TEST_CASE("test apple6 MMA kernel names are denied") {
   const std::vector<std::string> mma = {
-      "affine_qmm_t_float16_t_gs_128_b_2_alN_true_batch_0",
-      "affine_qmm_t_float16_t_gs_128_b_2_alN_true_batch_0_ib",
-      "affine_qmm_t_float16_t_gs_64_b_4_alN_true_batch_0_bm_64_bn_64_ib",
-      "affine_qmm_n_float16_t_gs_128_b_2_batch_0",
-      "affine_qmm_t_splitk_float16_t_gs_128_b_2_alN_true",
-      "affine_gather_qmm_t_float16_t_gs_128_b_4_alN_true",
-      "affine_gather_qmm_rhs_nt_float16_t_gs_128_b_4_bm_16_bn_32_bk_32",
-      "affine_gather_qmm_n_float16_t_gs_64_b_8",
-      "mxfp4_qmm_t_float16_t_gs_32_b_4_alN_true_batch_0",
-      "nvfp4_gather_qmm_t_float16_t_gs_16_b_4_alN_true",
+      "affine_qmm_t_float16_t_gs_128_b_2_hgs_0_alN_1_batch_0_bm_32_bn_32",
+      "affine_qmm_t_float16_t_gs_128_b_2_hgs_0_alN_1_batch_0_bm_32_bn_32_ib",
+      "affine_qmm_t_float16_t_gs_64_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_ib",
+      "affine_qmm_n_float16_t_gs_128_b_2_hgs_0_alN_0_batch_0_bm_32_bn_32",
+      "affine_qmm_t_splitk_float16_t_gs_128_b_2_hgs_0_alN_1_batch_0_bm_32_bn_32"
+      "_nax_false",
+      "affine_gather_qmm_t_float16_t_gs_128_b_4_hgs_0_alN_1_batch_0_bm_32_bn_32",
+      "affine_gather_qmm_rhs_float16_t_gs_128_b_4_hgs_0_t_1",
+      "affine_gather_qmm_n_float16_t_gs_64_b_8_hgs_0_alN_0_batch_0_bm_32_bn_32",
+      "mxfp4_qmm_t_float16_t_gs_32_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64",
+      "nvfp4_gather_qmm_t_float16_t_gs_16_b_4_hgs_0_alN_1_batch_0_bm_32_bn_32",
+      "affine_qmv_mma_float16_t_gs_64_b_4_wk_4_bn_16_tm_1_ib",
+      "mxfp4_qmv_mma_float16_t_gs_32_b_4_wk_8_bn_16_tm_1",
+      "affine_qmv_nax_float16_t_gs_64_b_4_wk_8_bn_32",
+      "steel_attention_split_float16_bq8_bk32_bd64_wm2_wn2",
       "steel_gemm_fused_nt_float16_float16_bm64_bn64_bk16_wm2_wn2_has_batch_t_"
       "use_out_source_n_do_axpby_n_align_M_t_align_N_t_align_K_t",
       "steel_gemm_splitk_nt_float16_float32_bm32_bn16_bk16_wm2_wn2_MN_taligned_"
@@ -47,7 +52,8 @@ TEST_CASE("test apple6 MMA kernel names are denied") {
       "winograd_conv_2d_input_transform_float16_bc32",
       "gated_delta_fused_chunk_float16_t_128_128_16_16_8",
       "gated_delta_fused_nax_float16_t_128_128_16_16_16_16",
-      "affine_qmm_t_nax_float16_t_gs_128_b_4_bm64_bn64_bk64",
+      "affine_qmm_t_nax_float16_t_gs_128_b_4_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_2"
+      "_wn_2",
       "steel_gemm_fused_nax_nn_float16_float16",
   };
   for (const auto& name : mma) {
@@ -59,18 +65,19 @@ TEST_CASE("test apple6 MMA kernel names are denied") {
 TEST_CASE("test apple6 MMA-free kernel names are allowed") {
   const std::vector<std::string> free = {
       // The quantized vector products the Apple6 route relies on.
-      "affine_qmv_fast_float16_t_gs_128_b_2_batch_0_pr_0_hgs_0_r_4",
-      "affine_qmv_fast_float16_t_gs_128_b_2_batch_0_pr_0_hgs_0_r_4_ib",
-      "affine_qmv_float16_t_gs_128_b_2_batch_0",
+      "affine_qmv_fast_float16_t_gs_128_b_2_hgs_0_batch_0_pr_0_r_4",
+      "affine_qmv_fast_float16_t_gs_128_b_2_hgs_0_batch_0_pr_0_r_4_ib",
+      "affine_qmv_float16_t_gs_128_b_2_hgs_0_batch_0_pr_0_r_4",
       "affine_qmv_wide_float16_t_gs_128_b_2_nv_5_kl_8_batch_0",
       "affine_qmv_wide_float16_t_gs_128_b_2_nv_5_kl_8_batch_0_ib",
       "affine_qmv_wide_rr_float16_t_gs_128_b_2_nv_5_batch_0",
       "affine_qgemm_simt_float16_t_gs_128_b_2_bm_32",
       "affine_qgemm_simt_bfloat16_t_gs_64_b_4_bm_8_ib",
       "affine_qmv_quad_float16_t_gs_128_b_2_d_128_batch_0",
-      "affine_sym_qmv_fast_float16_t_gs_128_b_2_batch_0_pr_0_hgs_0_r_4",
-      "affine_qvm_float16_t_gs_128_b_4",
-      "affine_qvm_split_k_float16_t_gs_128_b_4_spk_8",
+      "affine_sym_qmv_fast_float16_t_gs_128_b_2_hgs_0_batch_0_pr_0_r_4",
+      "affine_qvm_float16_t_gs_128_b_4_hgs_0_batch_0",
+      "affine_qvm_splitk_float16_t_gs_128_b_4_spk_8",
+      "sdpa_split_reduce_float16_t_64",
       "mxfp4_qmv_float16_t_gs_32_b_4_batch_0",
       "affine_dequantize_float16_t_gs_128_b_2",
       "affine_quantize_float16_t_gs_128_b_2",

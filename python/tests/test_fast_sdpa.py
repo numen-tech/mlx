@@ -8,6 +8,22 @@ import mlx.core as mx
 import mlx_tests
 
 
+class sdpa_split_route:
+    """ml-explore/mlx#4723's sdpa_split is behind MLX_SDPA_SPLIT in this fork
+    (kUpstreamRoutesVersion, numen-tech/gemma4-qat#1696); upstream's tests of it
+    run with the switch on."""
+
+    def __enter__(self):
+        self.saved = os.environ.get("MLX_SDPA_SPLIT")
+        os.environ["MLX_SDPA_SPLIT"] = "1"
+
+    def __exit__(self, *exc):
+        if self.saved is None:
+            os.environ.pop("MLX_SDPA_SPLIT", None)
+        else:
+            os.environ["MLX_SDPA_SPLIT"] = self.saved
+
+
 def make_causal_mask(qL, kL):
     offset = kL - qL
     q_indices = mx.arange(qL) + offset
@@ -1020,9 +1036,11 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     scale=scale,
                     mask=mask,
                 )
-                out = mx.fast.scaled_dot_product_attention(
-                    q, k, v, scale=scale, mask=mask, force_fused=True
-                )
+                with sdpa_split_route():
+                    out = mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=scale, mask=mask, force_fused=True
+                    )
+                    mx.eval(out)
                 tol = {mx.bfloat16: 2e-2, mx.float16: 5e-3, mx.float32: 1e-4}[dtype]
                 self.assertTrue(
                     mx.allclose(ref, out.astype(mx.float32), atol=tol, rtol=tol)
@@ -1033,9 +1051,11 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
         q = mx.zeros((1, 24, 6, 128), dtype=mx.float16)
         k = mx.zeros((1, 4, 128, 128), dtype=mx.float16)
         v = mx.full((1, 4, 128, 128), 10000, dtype=mx.float16)
-        out = mx.fast.scaled_dot_product_attention(
-            q, k, v, scale=128**-0.5, force_fused=True
-        )
+        with sdpa_split_route():
+            out = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=128**-0.5, force_fused=True
+            )
+            mx.eval(out)
         self.assertTrue(mx.all(mx.isfinite(out)))
         self.assertTrue(mx.allclose(out, mx.full_like(out, 10000)))
 
