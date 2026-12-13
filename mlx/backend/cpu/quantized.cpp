@@ -1511,8 +1511,15 @@ void fast::ConvertFP8::eval_cpu(
   encoder.dispatch([in = array::unsafe_weak_copy(in),
                     out = array::unsafe_weak_copy(out),
                     to_fp8 = to_fp8_]() mutable {
-#if defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && \
-    __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 150000
+    // From ml-explore/mlx-swift 0.33.1's override of this file, carried here so
+    // the Swift package compiles this file as it is: with the older Accelerate
+    // SIMD library (macOS < 15, iOS / Mac Catalyst < 18) the NEON fp16 fallback
+    // only specializes Simd<float16_t, 8>, so the N = 4 instantiation float64
+    // needs does not compile.
+#if (defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) &&  \
+     __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ < 150000) || \
+    (defined(MLX_SIMD_LIBRARY_VERSION) && MLX_SIMD_LIBRARY_VERSION < 6 && \
+     defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC))
     constexpr bool support_float64 = false;
 #else
     constexpr bool support_float64 = true;
