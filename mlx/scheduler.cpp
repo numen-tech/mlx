@@ -3,6 +3,7 @@
 #include <future>
 #include <thread>
 
+#include "mlx/allocator.h"
 #include "mlx/backend/cpu/eval.h"
 #include "mlx/backend/gpu/eval.h"
 #include "mlx/compile_impl.h"
@@ -90,6 +91,38 @@ struct StreamThread {
     cond.notify_one();
   }
 };
+
+void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
+  int n = n_active_tasks_.load();
+  // Fork: the limit is env::max_active_tasks() (MLX_MAX_ACTIVE_TASKS, 10
+  // unset, upstream's constant; numen-tech/gemma4-qat#2311).
+  if (n <= env::max_active_tasks() &&
+      !(n > 0 && allocator::over_memory_limit())) {
+    return;
+  }
+  // Commit any open streams
+  for (auto& s : open_streams) {
+    if (s.device == Device::gpu) {
+      gpu::finalize(s);
+    }
+  }
+  // Wait for one task to finish, repeat while memory is above the limit
+  do {
+    int n_old = n = n_active_tasks_.load();
+    if (n_old > 1) {
+      int n_gpu_old = n_active_gpu_tasks_.load();
+      while (n >= n_old) {
+        n_active_tasks_.wait(n);
+        n = n_active_tasks_.load();
+      }
+      // Fork: count the wait only when a GPU task completed during it
+      // (metal::Counters.waits, numen-tech/gemma4-qat#181).
+      if (n_active_gpu_tasks_.load() < n_gpu_old) {
+        gpu_waits_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  } while (n > 0 && allocator::over_memory_limit());
+}
 
 Scheduler::Scheduler() {
   is_main_thread();

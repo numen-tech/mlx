@@ -1,9 +1,8 @@
 // Copyright © 2024 Apple Inc.
 
+#include <fmt/format.h>
 #include <iostream>
-#include <mutex>
 #include <sstream>
-#include <unordered_map>
 
 #include "mlx/backend/common/compiled.h"
 #include "mlx/backend/metal/metal.h"
@@ -200,77 +199,37 @@ std::string write_template(
   return template_def.str();
 }
 
-std::string make_template_hash(const std::string& template_def) {
-  std::string template_hash;
-  template_hash.reserve(template_def.size());
-  for (size_t i = 0; i < template_def.size(); ++i) {
-    auto c = template_def[i];
-    if (c == '<' || c == '>' || c == '-') {
-      template_hash += '_';
-    } else if (
-        c == ',' && i + 1 < template_def.size() && template_def[i + 1] == ' ') {
-      template_hash += '_';
-      ++i;
-    } else {
-      template_hash += c;
+} // namespace
+
+std::string template_arguments_hash(
+    const std::vector<std::pair<std::string, TemplateArg>>& template_args) {
+  if (template_args.empty()) {
+    return "";
+  }
+
+  std::string hash;
+  hash.reserve(512);
+
+  for (const auto& [name, arg] : template_args) {
+    if (std::holds_alternative<int>(arg)) {
+      std::string number = std::to_string(std::get<int>(arg));
+      for (char& c : number) {
+        if (c == '-') {
+          c = '_';
+        }
+      }
+      hash += "_";
+      hash += number;
+    } else if (std::holds_alternative<bool>(arg)) {
+      hash += (std::get<bool>(arg)) ? "_t" : "_f";
+    } else if (std::holds_alternative<Dtype>(arg)) {
+      hash += "_";
+      hash += get_type_string(std::get<Dtype>(arg));
     }
   }
-  template_hash.pop_back();
-  return template_hash;
+
+  return hash;
 }
-
-// The name, source and source hash of one kernel variant.
-struct KernelVariant {
-  std::string name;
-  std::shared_ptr<const std::string> source;
-  size_t source_hash;
-};
-
-// One per kernel function, cleared when full. Callers own their entry, so a
-// clear is safe at any time.
-struct VariantCache {
-  std::mutex mutex;
-  std::unordered_map<std::string, std::shared_ptr<const KernelVariant>>
-      variants;
-};
-
-// Encodes each argument that the name and source depend on. Template arguments
-// add their kind, because `int` 1 and `bool` true give the same name.
-std::string variant_key(
-    const std::vector<array>& inputs,
-    const std::vector<Dtype>& output_dtypes,
-    const std::vector<std::pair<std::string, TemplateArg>>& template_args) {
-  std::string key;
-  auto append_bytes = [&key](auto v) {
-    key.append(reinterpret_cast<const char*>(&v), sizeof(v));
-  };
-  for (const auto& arr : inputs) {
-    key += static_cast<char>(arr.dtype().val());
-    key += arr.ndim() == 0                     ? 's'
-        : arr.size() < max_constant_array_size ? 'c'
-                                               : 'd';
-  }
-  for (const auto& dtype : output_dtypes) {
-    key += static_cast<char>(dtype.val());
-  }
-  for (const auto& [name, arg] : template_args) {
-    key += static_cast<char>(arg.index());
-    append_bytes(name.size());
-    key += name;
-    std::visit(
-        [&](auto v) {
-          if constexpr (std::is_same_v<decltype(v), Dtype>) {
-            key += static_cast<char>(v.val());
-          } else {
-            append_bytes(v);
-          }
-        },
-        arg);
-  }
-  return key;
-}
-
-} // namespace
 
 CustomKernelFunction metal_kernel(
     const std::string& name,
@@ -323,10 +282,8 @@ CustomKernelFunction metal_kernel(
     }
   }
 
-  auto cache = std::make_shared<VariantCache>();
-
   return [=,
-          cache = std::move(cache),
+          cache = std::make_shared<GeneratedSourceCache>(),
           shape_infos = std::move(shape_infos),
           attributes = std::move(attributes)](
              const std::vector<array>& inputs,
@@ -354,40 +311,27 @@ CustomKernelFunction metal_kernel(
 
     auto s = resolve_metal_kernel_stream(s_);
 
-    auto key = variant_key(inputs, output_dtypes, template_args);
-    std::shared_ptr<const KernelVariant> variant;
-    // Build a missing variant under the lock, so concurrent first callers
-    // build it once.
-    std::unique_lock lock(cache->mutex);
-    if (auto it = cache->variants.find(key); it != cache->variants.end()) {
-      variant = it->second;
+    std::string kernel_name =
+        "custom_kernel_" + name + template_arguments_hash(template_args);
+
+    // The generated source depends on the dtypes of the inputs and outputs
+    // and on how each input is passed (see `write_signature`). Include them
+    // in the kernel name so that a given name always maps to the same source.
+    for (const auto& arr : inputs) {
+      kernel_name += "_";
+      kernel_name += get_type_string(arr.dtype());
+      if (arr.ndim() == 0) {
+        kernel_name += "s";
+      } else if (arr.size() < max_constant_array_size) {
+        kernel_name += "c";
+      }
     }
-    if (!variant) {
-      std::string kernel_name = "custom_kernel_" + name;
-      std::string template_def = "";
-      if (!template_args.empty()) {
-        template_def = write_template(template_args);
-        auto template_hash = make_template_hash(template_def);
-        kernel_name += "_";
-        kernel_name += template_hash;
-      }
+    for (const auto& dtype : output_dtypes) {
+      kernel_name += "_";
+      kernel_name += get_type_string(dtype);
+    }
 
-      // The source depends on the input and output dtypes and on how each
-      // input is passed, so the name includes them.
-      for (const auto& arr : inputs) {
-        kernel_name += "_";
-        kernel_name += get_type_string(arr.dtype());
-        if (arr.ndim() == 0) {
-          kernel_name += "s";
-        } else if (arr.size() < max_constant_array_size) {
-          kernel_name += "c";
-        }
-      }
-      for (const auto& dtype : output_dtypes) {
-        kernel_name += "_";
-        kernel_name += get_type_string(dtype);
-      }
-
+    const auto& [kernel_source, source_hash] = cache->get(kernel_name, [&] {
       std::string kernel_source = write_signature(
           kernel_name,
           header,
@@ -402,7 +346,7 @@ CustomKernelFunction metal_kernel(
           atomic_outputs);
 
       if (!template_args.empty()) {
-        template_def = kernel_name + template_def;
+        std::string template_def = kernel_name + write_template(template_args);
         kernel_source += "\ntemplate [[host_name(\"";
         kernel_source += kernel_name;
         kernel_source += "\")]] [[kernel]] decltype(";
@@ -411,23 +355,13 @@ CustomKernelFunction metal_kernel(
         kernel_source += template_def;
         kernel_source += ";\n";
       }
-
-      auto source_hash = std::hash<std::string>{}(kernel_source);
-      variant = std::make_shared<const KernelVariant>(KernelVariant{
-          std::move(kernel_name),
-          std::make_shared<const std::string>(std::move(kernel_source)),
-          source_hash});
-      if (cache->variants.size() >= metal_kernel_max_cached_variants) {
-        cache->variants.clear();
-      }
-      cache->variants.emplace(std::move(key), variant);
-    }
-    lock.unlock();
+      return kernel_source;
+    });
 
     if (verbose) {
       std::cout << "Generated source code for `" << name << "`:" << std::endl
                 << "```" << std::endl
-                << *variant->source << std::endl
+                << kernel_source << std::endl
                 << "```" << std::endl;
     }
 
@@ -436,8 +370,9 @@ CustomKernelFunction metal_kernel(
         std::move(output_dtypes),
         std::make_shared<CustomKernel>(
             s,
-            variant->name,
-            variant->source,
+            std::move(kernel_name),
+            kernel_source,
+            source_hash,
             grid,
             threadgroup,
             shape_infos,
@@ -446,8 +381,7 @@ CustomKernelFunction metal_kernel(
             std::vector<ScalarArg>{},
             false,
             0,
-            compile_options.serialize(),
-            variant->source_hash),
+            compile_options.serialize()),
         std::move(inputs));
   };
 }

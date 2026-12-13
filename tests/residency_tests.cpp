@@ -1,6 +1,9 @@
 // Copyright © 2026 Apple Inc.
 
+#include <unistd.h>
+#include <algorithm>
 #include <cstdlib>
+#include <memory>
 #include <vector>
 
 #include <mach/vm_page_size.h>

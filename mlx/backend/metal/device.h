@@ -10,7 +10,7 @@
 #include <unordered_set>
 
 #include "mlx/array.h"
-#include "mlx/backend/common/metal_kernel.h"
+#include "mlx/backend/common/custom_kernel.h"
 #include "mlx/backend/metal/gpu_family.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/backend/metal/resident.h"
@@ -102,6 +102,12 @@ class MLX_API CommandEncoder {
   bool needs_commit() const;
   void commit(std::function<void()> completion = nullptr);
   void synchronize(bool explicit_sync = false);
+#ifndef NDEBUG
+  void verify_graph(
+      const char* primitive_name,
+      const std::vector<array>& inputs,
+      const std::vector<array>& outputs);
+#endif
 
   MTL::CommandBuffer* get_command_buffer() const {
     return buffer_.get();
@@ -145,6 +151,9 @@ class MLX_API CommandEncoder {
   std::unordered_set<MTL::Resource*> concurrent_outputs_;
   std::unordered_set<const void*> all_inputs_;
   std::unordered_set<const void*> all_outputs_;
+#ifndef NDEBUG
+  std::vector<void*> registered_data_ptrs_;
+#endif
 
   // A map of prior command encoder outputs to their corresponding fence.
   std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
@@ -177,7 +186,7 @@ class MLX_API Device {
   // Throws UnsupportedGPUFamilyError on an Apple6 GPU. Called by every
   // dispatch that is about to build an MMA kernel; `what` names the operation.
   void require_mma(const std::string& what) const;
-  std::tuple<int, int> get_max_ops_mb_per_buffer() const {
+  std::tuple<int, int> get_default_max_ops_mb_per_buffer() const {
     return std::make_tuple(max_ops_per_buffer_, max_mb_per_buffer_);
   }
 
@@ -187,7 +196,7 @@ class MLX_API Device {
 
   MTL::Library* get_library(
       const std::string& name,
-      const CompileOptions& compile_options,
+      const fast::CompileOptions& compile_options,
       const std::function<std::string(void)>& builder);
 
   MTL::Library* get_library(
@@ -218,7 +227,7 @@ class MLX_API Device {
  private:
   NS::SharedPtr<MTL::Library> build_library_(
       const std::string& source_string,
-      const CompileOptions& compile_options = {});
+      const fast::CompileOptions& compile_options = {});
 
   NS::SharedPtr<MTL::Function> get_function_(
       const std::string& name,
@@ -273,7 +282,8 @@ std::unordered_map<int, CommandEncoder>& get_command_encoders();
 std::unordered_map<int, CommandEncoder>& get_global_command_encoders();
 NS::SharedPtr<NS::AutoreleasePool> new_scoped_memory_pool();
 
-bool is_nax_available();
+// Number of GPU cores, or 0 when it is not known.
+int gpu_core_count();
 
 // The NAX decision is_nax_available() caches: macOS/iOS 26.2+, not disabled by
 // MLX_DISABLE_NAX (numen-tech/gemma4-qat#1085), and MLX_METAL_NAX's answer:
@@ -319,7 +329,34 @@ constexpr int kNonresidentArrayVersion = 1;
 // 2: set_qmv_mma(true) (metal.h) turns it on as MLX_QMV_MMA=1 does, without
 //    touching the environment; qmv_mma_device() says whether the GPU can take
 //    it. The environment is read only by a call that passes every shape test.
-constexpr int kQmvMmaVersion = 2;
+// 3: the kernel is upstream's v0.32.5 one (the same bits at 4 and 8 bits).
+//    MLX_QMV_MMA=2, with the flag off, takes upstream's whole v0.32.5 rule in
+//    place of the rule above: affine at 2 to 8 bits (not 7) and the fp modes,
+//    qmv_mma without NAX and qmv_nax with it (ml-explore/mlx#4712, #4781,
+//    #4827, #4860, #4890). The flag and MLX_QMV_MMA=1 route as at version 2
+//    (numen-tech/gemma4-qat#1696).
+constexpr int kQmvMmaVersion = 3;
+
+// Bumped when the set of upstream routes the fork carries off by default
+// changes. Each one sends a call the fork routes today to another kernel,
+// which moves the result's low bits; each is read from the environment on
+// every call that passes the route's shape tests, never cached. A binding
+// reads it to tell which switches a core carries.
+// 1: (v0.32.5 sync, numen-tech/gemma4-qat#1696)
+//    MLX_QMV_MMA=2: upstream's qmv_mma / qmv_nax rule (kQmvMmaVersion 3).
+//    MLX_QMM_NAX_STAGED=1: ml-explore/mlx#4682 and #4781's NAX qmm routes: the
+//    staged qmm_t_nax kernel, the NAX split-K kernel with K partitions from
+//    the GPU core count (ahead of the fork's split-K NAX body and
+//    fall-through), and the NAX qmm for 8 or more rows under the qmv batch
+//    limit.
+//    MLX_SDPA_SPLIT=1: ml-explore/mlx#4723's sdpa_split kernels for a query of
+//    up to 8 tokens whose heads stack to 33 to 128 rows per KV head.
+//    Not switched, taken as upstream has them: the fused head-dim-256 rule at
+//    512 to 1,023 rows on NAX (ml-explore/mlx#4893; GPU generation 19 keeps
+//    the unfused path, numen-tech/gemma4-qat#1102) and the fp4 loader of
+//    ml-explore/mlx#4709. Not taken: the 8-vector affine qmv_wide tile of
+//    ml-explore/mlx#4728 (bitwise equal, slower at 8 rows).
+constexpr int kUpstreamRoutesVersion = 1;
 
 // Bumped when the head-dim-512 prefill route (scaled_dot_product_attention.cpp
 // set_sdpa_d512_prefill) changes. A binding reads it to tell whether a core
