@@ -204,6 +204,18 @@ inline int max_active_tasks() {
   return max_active_tasks_;
 }
 
+// config::get for a default that depends on the call. config::get stores the
+// first value it returns, default included, so a default computed from the
+// call's arguments would be the first call's for the rest of the process
+// (ml-explore/mlx#4647 as of v0.32.5). This stores a sentinel instead and
+// applies the default on each call; a value set through the config or the
+// environment still wins.
+inline int get_config_or(const char* name, int call_default) {
+  constexpr int unset = std::numeric_limits<int>::min();
+  int value = config::get(name, unset);
+  return value == unset ? call_default : value;
+}
+
 inline int max_ops_per_buffer(int default_value) {
   return config::get("MLX_MAX_OPS_PER_BUFFER", default_value);
 }
