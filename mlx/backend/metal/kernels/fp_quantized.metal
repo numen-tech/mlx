@@ -266,4 +266,27 @@ instantiate_quantized_all_quants(bfloat16_t)
 instantiate_quantized_all_quants_no_global_scale(float)
 instantiate_quantized_all_quants_no_global_scale(float16_t)
 instantiate_quantized_all_quants_no_global_scale(bfloat16_t)
+
+///////////////////////////////////////////////////////////////////////////////
+// Fork variant (numen-tech/mlx): fp_gather_qmv_p1, the one-pack gather_qmv
+// (MLX_QMV_GATHER_P1, gemma4-qat#2311). quantized.cpp names it without an
+// "_hgs_0" tag and with "_hgs" for a global scale.
+///////////////////////////////////////////////////////////////////////////////
+
+#define instantiate_gather_qmv_p1(type, mode, group_size, bits)                \
+  instantiate_kernel(                                                          \
+      #mode "_gather_qmv_p1_" #type "_gs_" #group_size "_b_" #bits,            \
+      fp_gather_qmv_p1, type, group_size, bits, false)
+
+#define instantiate_gather_qmv_p1_all(type)            \
+  instantiate_gather_qmv_p1(type, mxfp4, 32, 4)        \
+  instantiate_gather_qmv_p1(type, mxfp8, 32, 8)        \
+  instantiate_gather_qmv_p1(type, nvfp4, 16, 4)        \
+  instantiate_kernel(                                  \
+      "nvfp4_gather_qmv_p1_" #type "_gs_16_b_4_hgs",   \
+      fp_gather_qmv_p1, type, 16, 4, true)
+
+instantiate_gather_qmv_p1_all(float)
+instantiate_gather_qmv_p1_all(float16_t)
+instantiate_gather_qmv_p1_all(bfloat16_t)
 // clang-format on

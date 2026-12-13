@@ -5,6 +5,7 @@
 #include "mlx/backend/metal/kernels/steel/gemm/gemm.h"
 #include "mlx/backend/metal/kernels/steel/gemm/nax.h"
 #include "mlx/backend/metal/kernels/steel/gemm/loader.h"
+#include "mlx/backend/metal/kernels/quantized_utils.h"
 #include "mlx/backend/metal/kernels/quantized_nax.h"
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -135,4 +136,59 @@
 instantiate_quantized_all_bits(32)
 instantiate_quantized_all_bits(64)
 instantiate_quantized_all_bits(128)
+
+///////////////////////////////////////////////////////////////////////////////
+// Fork variants (numen-tech/mlx): upstream's name plus the fork's suffix.
+// "_ib" (implied bias) at 1/2/4/8 bits, "_rs" (row stride) at 4/8 bits.
+///////////////////////////////////////////////////////////////////////////////
+
+#define instantiate_qmm_ib(name, type, group_size, bits, aligned_n, batch, bm) \
+  instantiate_kernel( \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_alN_" #aligned_n "_batch_" #batch "_bm_" #bm "_bn_64_wm_2_wn_2_ib", \
+      name, type, group_size, bits, false, aligned_n, batch, bm, 64, 64, 2, 2, true)
+
+#define instantiate_qmm_rs(name, type, group_size, bits, aligned_n, batch, bm) \
+  instantiate_kernel( \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_alN_" #aligned_n "_batch_" #batch "_bm_" #bm "_bn_64_wm_2_wn_2_rs", \
+      name, type, group_size, bits, false, aligned_n, batch, bm, 64, 64, 2, 2, false, true)
+
+#define instantiate_qmm_fork(macro, type, group_size, bits)        \
+  macro(affine_qmm_t_nax, type, group_size, bits, 0, 0, 32)        \
+  macro(affine_qmm_t_nax, type, group_size, bits, 0, 1, 32)        \
+  macro(affine_qmm_t_nax, type, group_size, bits, 1, 0, 32)        \
+  macro(affine_qmm_t_nax, type, group_size, bits, 1, 1, 32)        \
+  macro(affine_qmm_t_nax, type, group_size, bits, 0, 0, 64)        \
+  macro(affine_qmm_t_nax, type, group_size, bits, 0, 1, 64)        \
+  macro(affine_qmm_t_nax, type, group_size, bits, 1, 0, 64)        \
+  macro(affine_qmm_t_nax, type, group_size, bits, 1, 1, 64)        \
+  macro(affine_qmm_n_nax, type, group_size, bits, 0, 0, 64)        \
+  macro(affine_qmm_n_nax, type, group_size, bits, 0, 1, 64)
+
+// The transposed sorted gather kernel (gemma4-qat#1833), both row tiles.
+#define instantiate_grouped_qmm_ib(type, group_size, bits, bm) \
+  instantiate_kernel( \
+      "affine_gather_qmm_rhs_nax_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_t_1_bm_" #bm "_bn_64_ib", \
+      affine_gather_qmm_rhs_nax, type, group_size, bits, false, true, bm, 64, 64, 2, 2, true)
+
+#define instantiate_fork_ib(type, group_size, bits)                   \
+  instantiate_qmm_fork(instantiate_qmm_ib, type, group_size, bits)    \
+  instantiate_grouped_qmm_ib(type, group_size, bits, 32)              \
+  instantiate_grouped_qmm_ib(type, group_size, bits, 64)
+
+#define instantiate_fork_group(type, group_size)                      \
+  instantiate_fork_ib(type, group_size, 1)                            \
+  instantiate_fork_ib(type, group_size, 2)                            \
+  instantiate_fork_ib(type, group_size, 4)                            \
+  instantiate_fork_ib(type, group_size, 8)                            \
+  instantiate_qmm_fork(instantiate_qmm_rs, type, group_size, 4)       \
+  instantiate_qmm_fork(instantiate_qmm_rs, type, group_size, 8)
+
+#define instantiate_fork(type)        \
+  instantiate_fork_group(type, 32)    \
+  instantiate_fork_group(type, 64)    \
+  instantiate_fork_group(type, 128)
+
+instantiate_fork(float)
+instantiate_fork(float16_t)
+instantiate_fork(bfloat16_t)
 // clang-format on
