@@ -1097,66 +1097,53 @@ MTL::ComputePipelineState* get_gather_qmm_kernel(
     const std::string& hash_name,
     const metal::MTLFCList& func_consts,
     const array& x,
+    const std::string& mode,
     int group_size,
     int bits,
-    const std::string& mode,
+    bool has_global_scale,
+    bool transpose,
     int bm,
     int bn,
     int bk,
     int wm,
     int wn,
-    bool transpose,
-    bool has_global_scale,
     bool implied_bias) {
   const auto& lib_name = kernel_name;
   auto lib = d.get_library(lib_name, [&]() {
     std::string kernel_source;
     concatenate(
         kernel_source, metal::utils(), metal::quantized_utils(), metal::gemm());
-    bool is_affine = mode == "affine";
-    // Only the fp kernel takes a global scale.
-    auto template_def = is_affine ? get_template_definition(
-                                        lib_name,
-                                        "affine_gather_qmm_rhs",
-                                        get_type_string(x.dtype()),
-                                        group_size,
-                                        bits,
-                                        bm,
-                                        bn,
-                                        bk,
-                                        wm,
-                                        wn,
-                                        transpose)
-                                  : get_template_definition(
-                                        lib_name,
-                                        "fp_gather_qmm_rhs",
-                                        get_type_string(x.dtype()),
-                                        group_size,
-                                        bits,
-                                        bm,
-                                        bn,
-                                        bk,
-                                        wm,
-                                        wn,
-                                        transpose,
-                                        has_global_scale);
+    bool is_affine = (mode == "affine");
     // The implied-bias twin takes a trailing template arg, passed on this
     // branch alone so every other definition stays byte-identical.
-    if (is_affine && implied_bias) {
-      template_def = get_template_definition(
-          lib_name,
-          "affine_gather_qmm_rhs",
-          get_type_string(x.dtype()),
-          group_size,
-          bits,
-          bm,
-          bn,
-          bk,
-          wm,
-          wn,
-          transpose,
-          true);
-    }
+    auto template_def = (is_affine && implied_bias)
+        ? get_template_definition(
+              lib_name,
+              "affine_gather_qmm_rhs",
+              get_type_string(x.dtype()),
+              group_size,
+              bits,
+              has_global_scale,
+              transpose,
+              bm,
+              bn,
+              bk,
+              wm,
+              wn,
+              true)
+        : get_template_definition(
+              lib_name,
+              is_affine ? "affine_gather_qmm_rhs" : "fp_gather_qmm_rhs",
+              get_type_string(x.dtype()),
+              group_size,
+              bits,
+              has_global_scale,
+              transpose,
+              bm,
+              bn,
+              bk,
+              wm,
+              wn);
     concatenate(
         kernel_source,
         is_affine ? metal::quantized() : metal::fp_quantized(),
@@ -1351,16 +1338,16 @@ MTL::ComputePipelineState* get_gather_qmm_nax_kernel(
     const std::string& hash_name,
     const metal::MTLFCList& func_consts,
     const array& x,
+    const std::string& mode,
     int group_size,
     int bits,
-    const std::string& mode,
+    bool has_global_scale,
+    bool transpose,
     int bm,
     int bn,
     int bk,
     int wm,
     int wn,
-    bool transpose,
-    bool has_global_scale,
     bool implied_bias) {
   const auto& lib_name = kernel_name;
   auto lib = d.get_library(lib_name, [&]() {
@@ -1370,50 +1357,37 @@ MTL::ComputePipelineState* get_gather_qmm_nax_kernel(
         metal::utils(),
         metal::gemm_nax(),
         metal::quantized_utils());
-    bool is_affine = mode == "affine";
-    // Only the fp kernel takes a global scale.
-    auto template_def = is_affine ? get_template_definition(
-                                        lib_name,
-                                        "affine_gather_qmm_rhs_nax",
-                                        get_type_string(x.dtype()),
-                                        group_size,
-                                        bits,
-                                        bm,
-                                        bn,
-                                        bk,
-                                        wm,
-                                        wn,
-                                        transpose)
-                                  : get_template_definition(
-                                        lib_name,
-                                        "fp_gather_qmm_rhs_nax",
-                                        get_type_string(x.dtype()),
-                                        group_size,
-                                        bits,
-                                        bm,
-                                        bn,
-                                        bk,
-                                        wm,
-                                        wn,
-                                        transpose,
-                                        has_global_scale);
+    bool is_affine = (mode == "affine");
     // The implied-bias twin takes a trailing template arg, passed on this
     // branch alone so every other definition stays byte-identical.
-    if (is_affine && implied_bias) {
-      template_def = get_template_definition(
-          lib_name,
-          "affine_gather_qmm_rhs_nax",
-          get_type_string(x.dtype()),
-          group_size,
-          bits,
-          bm,
-          bn,
-          bk,
-          wm,
-          wn,
-          transpose,
-          true);
-    }
+    auto template_def = (is_affine && implied_bias)
+        ? get_template_definition(
+              lib_name,
+              "affine_gather_qmm_rhs_nax",
+              get_type_string(x.dtype()),
+              group_size,
+              bits,
+              has_global_scale,
+              transpose,
+              bm,
+              bn,
+              bk,
+              wm,
+              wn,
+              true)
+        : get_template_definition(
+              lib_name,
+              is_affine ? "affine_gather_qmm_rhs_nax" : "fp_gather_qmm_rhs_nax",
+              get_type_string(x.dtype()),
+              group_size,
+              bits,
+              has_global_scale,
+              transpose,
+              bm,
+              bn,
+              bk,
+              wm,
+              wn);
     concatenate(
         kernel_source,
         is_affine ? metal::quantized_nax() : metal::fp_quantized_nax(),
@@ -1475,35 +1449,98 @@ MTL::ComputePipelineState* get_steel_attention_nax_kernel(
     bool split_d) {
   const auto& lib_name = kernel_name;
   auto lib = d.get_library(lib_name, [&]() {
-    // attention_nax_dsplit has no BV parameter (BV == BD), matching
-    // instantiate_attn_dsplit in steel_attention_nax.metal.
-    auto template_def = split_d ? get_template_definition(
-                                      lib_name,
-                                      "attention_nax_dsplit",
-                                      get_type_string(q.dtype()),
-                                      bq,
-                                      bk,
-                                      bd,
-                                      wm,
-                                      wn,
-                                      get_type_string(m.dtype()))
-                                : get_template_definition(
-                                      lib_name,
-                                      "attention_nax",
-                                      get_type_string(q.dtype()),
-                                      bq,
-                                      bk,
-                                      bd,
-                                      bv,
-                                      wm,
-                                      wn,
-                                      get_type_string(m.dtype()));
+    // attention_nax_dsplit has no BV template parameter.
+    std::string template_def;
+    if (split_d) {
+      template_def = get_template_definition(
+          lib_name,
+          "attention_nax_dsplit",
+          get_type_string(q.dtype()),
+          bq,
+          bk,
+          bd,
+          wm,
+          wn,
+          get_type_string(m.dtype()));
+    } else {
+      template_def = get_template_definition(
+          lib_name,
+          "attention_nax",
+          get_type_string(q.dtype()),
+          bq,
+          bk,
+          bd,
+          bv,
+          wm,
+          wn,
+          get_type_string(m.dtype()));
+    }
     std::string kernel_source;
     concatenate(
         kernel_source,
         metal::utils(),
         metal::steel_attention_nax(),
         template_def);
+    return kernel_source;
+  });
+  return d.get_kernel(kernel_name, lib, hash_name, func_consts);
+}
+
+MTL::ComputePipelineState* get_steel_attention_split_kernel(
+    metal::Device& d,
+    const std::string& kernel_name,
+    const std::string& hash_name,
+    const metal::MTLFCList& func_consts,
+    const array& q,
+    int bq,
+    int bk,
+    int bd,
+    int wm,
+    int wn) {
+  const auto& lib_name = kernel_name;
+  auto lib = d.get_library(lib_name, [&]() {
+    std::string kernel_source;
+    concatenate(
+        kernel_source,
+        metal::utils(),
+        metal::steel_attention(),
+        get_template_definition(
+            lib_name,
+            "attention_split",
+            get_type_string(q.dtype()),
+            bq,
+            bk,
+            bd,
+            wm,
+            wn));
+    return kernel_source;
+  });
+  return d.get_kernel(kernel_name, lib, hash_name, func_consts);
+}
+
+MTL::ComputePipelineState* get_steel_attention_split_nax_kernel(
+    metal::Device& d,
+    const std::string& kernel_name,
+    const std::string& hash_name,
+    const metal::MTLFCList& func_consts,
+    const array& q,
+    int bk,
+    int bd,
+    int wn) {
+  const auto& lib_name = kernel_name;
+  auto lib = d.get_library(lib_name, [&]() {
+    std::string kernel_source;
+    concatenate(
+        kernel_source,
+        metal::utils(),
+        metal::steel_attention_nax(),
+        get_template_definition(
+            lib_name,
+            "attention_split_nax",
+            get_type_string(q.dtype()),
+            bk,
+            bd,
+            wn));
     return kernel_source;
   });
   return d.get_kernel(kernel_name, lib, hash_name, func_consts);

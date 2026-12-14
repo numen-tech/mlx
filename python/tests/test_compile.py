@@ -15,6 +15,33 @@ import numpy as np
 
 
 class TestCompile(mlx_tests.MLXTestCase):
+    def test_scalar_bfloat16_cast_with_float_output(self):
+        def fun(x):
+            y = x * 1.01
+            return y, y.astype(mx.bfloat16)
+
+        compiled = mx.compile(fun)
+        for shape in ((), (1,), (4,)):
+            for value in (
+                0.0,
+                -0.0,
+                0.01,
+                -0.01,
+                1.0,
+                1e-20,
+                1e20,
+                float("inf"),
+                -float("inf"),
+                float("nan"),
+            ):
+                with self.subTest(shape=shape, value=value):
+                    x = mx.full(shape, value)
+                    expected = fun(x)
+                    actual = compiled(x)
+                    for a, b in zip(actual, expected):
+                        self.assertEqual(a.dtype, b.dtype)
+                        self.assertTrue(mx.array_equal(a, b, equal_nan=True))
+
     def test_simple_compile(self):
         def fun(x, y):
             return x + y
@@ -1727,6 +1754,16 @@ class TestCompile(mlx_tests.MLXTestCase):
 
         x = mx.array([1.0, float("nan"), 3.0])
         self.assertTrue(mx.array_equal(mx.compile(fun)(x), mx.array([False, True])))
+
+    def test_compile_output_through_noop_is_kept(self):
+        def fun(x):
+            a = x.astype(mx.float32) * 2
+            b = mx.stop_gradient(x.astype(mx.float32))
+            return a, b
+
+        a, b = mx.compile(fun)(mx.array([1, 2, 3]))
+        self.assertTrue(mx.array_equal(a, mx.array([2.0, 4.0, 6.0])))
+        self.assertTrue(mx.array_equal(b, mx.array([1.0, 2.0, 3.0])))
 
 
 if __name__ == "__main__":

@@ -58,7 +58,7 @@ TEST_CASE("test metal kernel template argument kinds do not collide") {
   CHECK_EQ(as_int.item<int>(), sizeof(int));
   CHECK_EQ(as_bool.item<int>(), sizeof(bool));
 
-  // Memoized variants give the same results again.
+  // Cached variants give the same results again.
   auto as_bool_again = call_sizeof(kernel, inp, {{"V", true}});
   auto as_int_again = call_sizeof(kernel, inp, {{"V", 1}});
   CHECK_EQ(as_bool_again.item<int>(), sizeof(bool));
@@ -118,6 +118,21 @@ TEST_CASE("test metal kernel copies share the memo across threads") {
       CHECK_EQ(outs[t][i].item<int>(), expected);
     }
   }
+}
+
+TEST_CASE("test metal kernel template parameter names are part of the memo") {
+  // The same values under swapped names: the kernel name is the same, the
+  // signature is not.
+  auto kernel = fast::metal_kernel(
+      "difference_kernel", {"inp"}, {"out"}, "out[0] = A - B;");
+  auto inp = zeros({1}, int32);
+  auto a_first = call_sizeof(kernel, inp, {{"A", 7}, {"B", 2}});
+  auto b_first = call_sizeof(kernel, inp, {{"B", 7}, {"A", 2}});
+  CHECK_EQ(name_and_source(a_first).first, name_and_source(b_first).first);
+  CHECK_NE(name_and_source(a_first).second, name_and_source(b_first).second);
+  CHECK_EQ(a_first.item<int>(), 5);
+  CHECK_EQ(b_first.item<int>(), -5);
+  CHECK_EQ(call_sizeof(kernel, inp, {{"A", 7}, {"B", 2}}).item<int>(), 5);
 }
 
 TEST_CASE("test metal kernel variant memo is bounded") {

@@ -31,6 +31,7 @@ bool fast::ScaledDotProductAttention::use_fallback(
     bool has_arr_mask,
     bool do_causal,
     bool has_sinks,
+    int window_size,
     bool is_training,
     bool output_logsumexp,
     bool force_fused,
@@ -61,25 +62,37 @@ bool fast::ScaledDotProductAttention::use_d512_prefill_route(
   return false;
 }
 
+bool fast::ScaledDotProductAttention::use_split_route(
+    const array& q,
+    const array& k,
+    const array& v,
+    bool has_arr_mask,
+    bool has_sinks,
+    int window_size,
+    bool output_logsumexp,
+    Stream s) {
+  return false;
+}
+
 bool fast::ScaledDotProductAttention::supports_bool_mask() {
   return false;
 }
 
 bool fast::GatedDeltaUpdate::use_fallback(
-    const int Hk,
-    const int Dk,
-    const int Hv,
-    const int Dv,
-    const bool has_mask,
+    int Hk,
+    int Dk,
+    int Hv,
+    int Dv,
+    bool has_mask,
     Stream s) {
   return true;
 }
 
 bool fast::GatedDeltaUpdateVJP::use_fallback(
-    const int Hk,
-    const int Dk,
-    const int Hv,
-    const int Dv,
+    int Hk,
+    int Dk,
+    int Hv,
+    int Dv,
     Stream s) {
   return true;
 }

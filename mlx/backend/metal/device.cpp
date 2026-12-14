@@ -8,6 +8,11 @@
 
 #include <fmt/format.h>
 
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#include <IOKit/IOKitLib.h>
+#endif
+
 #define NS_PRIVATE_IMPLEMENTATION
 #define CA_PRIVATE_IMPLEMENTATION
 #define MTL_PRIVATE_IMPLEMENTATION
@@ -55,18 +60,29 @@ std::vector<std::string> kernel_trace_names;
 
 constexpr const char* default_mtllib_path = METAL_PATH;
 
+const std::string& metal_gpu_arch() {
+  static std::string gpu_arch_ = []() {
+    if (const char* str = std::getenv("MLX_METAL_GPU_ARCH")) {
+      return str;
+    } else {
+      return "";
+    }
+  }();
+  return gpu_arch_;
+}
+
 void set_compile_options(
     MTL::CompileOptions* mtl_options,
-    const CompileOptions& compile_options) {
+    const fast::CompileOptions& compile_options) {
   if (__builtin_available(macOS 15, iOS 18, tvOS 18, visionOS 2, *)) {
     switch (compile_options.math_mode) {
-      case MathMode::Safe:
+      case fast::MathMode::Safe:
         mtl_options->setMathMode(MTL::MathModeSafe);
         break;
-      case MathMode::Relaxed:
+      case fast::MathMode::Relaxed:
         mtl_options->setMathMode(MTL::MathModeRelaxed);
         break;
-      case MathMode::Fast:
+      case fast::MathMode::Fast:
         mtl_options->setMathMode(MTL::MathModeFast);
         break;
       default:
@@ -75,17 +91,17 @@ void set_compile_options(
     // mathFloatingPointFunctions defaults to Fast whatever the mathMode, so set
     // Precise unless fast math was requested.
     mtl_options->setMathFloatingPointFunctions(
-        compile_options.math_mode == MathMode::Fast
+        compile_options.math_mode == fast::MathMode::Fast
             ? MTL::MathFloatingPointFunctionsFast
             : MTL::MathFloatingPointFunctionsPrecise);
   } else {
-    if (compile_options.math_mode == MathMode::Relaxed) {
+    if (compile_options.math_mode == fast::MathMode::Relaxed) {
       throw std::runtime_error(
           "[metal::Device] Metal math mode `relaxed` requires macOS 15, "
           "iOS 18, tvOS 18, or visionOS 2.");
     }
     mtl_options->setFastMathEnabled(
-        compile_options.math_mode == MathMode::Fast);
+        compile_options.math_mode == fast::MathMode::Fast);
   }
 }
 
@@ -392,6 +408,12 @@ void CommandEncoder::set_input_array(
   if (all_inputs_.insert(a.buffer().ptr()).second) {
     buffer_sizes_ += a.data_size();
   }
+#ifndef NDEBUG
+  if (allocator::verify_graph_enabled() && a.data_shared_ptr()->is_owned()) {
+    registered_data_ptrs_.push_back(a.buffer().raw_ptr());
+  }
+#endif
+
   auto r_buf = static_cast<MTL::Resource*>(const_cast<void*>(a.buffer().ptr()));
   next_inputs_.insert(r_buf);
   needs_barrier_ =
@@ -411,6 +433,11 @@ void CommandEncoder::set_output_array(
 
 void CommandEncoder::register_output_array(const array& a) {
   all_outputs_.insert(a.buffer().ptr());
+#ifndef NDEBUG
+  if (allocator::verify_graph_enabled() && a.data_shared_ptr()->is_owned()) {
+    registered_data_ptrs_.push_back(a.buffer().raw_ptr());
+  }
+#endif
 
   auto buf = static_cast<MTL::Resource*>(const_cast<void*>(a.buffer().ptr()));
   if (concurrent_) {
@@ -550,6 +577,9 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   next_outputs_.clear();
   concurrent_outputs_.clear();
   all_inputs_.clear();
+#ifndef NDEBUG
+  registered_data_ptrs_.clear();
+#endif
 }
 
 void CommandEncoder::signal_event(Event event, uint64_t value) {
@@ -565,7 +595,9 @@ void CommandEncoder::wait_event(Event event, uint64_t value) {
 }
 
 bool CommandEncoder::needs_commit() const {
-  auto [max_ops, max_mb] = device_.get_max_ops_mb_per_buffer();
+  auto [max_ops, max_mb] = device_.get_default_max_ops_mb_per_buffer();
+  max_ops = env::max_ops_per_buffer(max_ops);
+  max_mb = env::max_mb_per_buffer(max_mb);
   return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
 }
 
@@ -637,6 +669,51 @@ void CommandEncoder::synchronize(bool explicit_sync) {
   }
 }
 
+#ifndef NDEBUG
+void CommandEncoder::verify_graph(
+    const char* primitive_name,
+    const std::vector<array>& inputs,
+    const std::vector<array>& outputs) {
+  // Fork (numen-tech/gemma4-qat#1696): off unless MLX_VERIFY_GRAPH=1
+  // (allocator::verify_graph_enabled). After every primitive the check
+  // (ml-explore/mlx#4711) looks up each pointer the open command buffer has
+  // registered and compares each of its temporaries, so a buffer of n
+  // primitives costs n^2. A host that lifts the per-buffer op limit (a
+  // 3,300-dispatch step in one buffer) ran 40 times slower in a build without
+  // NDEBUG.
+  if (exiting_ || !allocator::verify_graph_enabled()) {
+    return;
+  }
+  if (allocator::allocator().has_invalid_memory(registered_data_ptrs_)) {
+    throw std::runtime_error(
+        fmt::format(
+            "There are invalid memory registered when calling {}::eval_gpu, "
+            "which is a bug that corrupts the graph, and usually caused by "
+            "temporary arrays not registered with \"add_temporary\" method.",
+            primitive_name));
+  }
+  for (const auto& temp : temporaries_) {
+    auto pred = [&temp](auto& arr) {
+      return arr.data_shared_ptr() == temp.data_shared_ptr();
+    };
+    if (std::find_if(inputs.begin(), inputs.end(), pred) != inputs.end()) {
+      throw std::runtime_error(
+          fmt::format(
+              "An input of array is registered as temporary when calling "
+              "{}::eval_gpu, which is a bug that corrupts the graph.",
+              primitive_name));
+    }
+    if (std::find_if(outputs.begin(), outputs.end(), pred) != outputs.end()) {
+      throw std::runtime_error(
+          fmt::format(
+              "A output of array is registered as temporary when calling "
+              "{}::eval_gpu, which is a bug that corrupts the graph.",
+              primitive_name));
+    }
+  }
+}
+#endif
+
 MTL::ComputeCommandEncoder* CommandEncoder::get_command_encoder() {
   if (!encoder_) {
     error_.check();
@@ -661,7 +738,7 @@ Device::Device() : device_(load_device()), residency_sets_(device_.get()) {
     std::cerr << "[metal::Device] ignoring MLX_FORCE_GPU_FAMILY='" << forced
               << "' (only 'apple6' is recognized)" << std::endl;
   }
-  arch_ = env::metal_gpu_arch();
+  arch_ = metal_gpu_arch();
   if (arch_.empty()) {
     arch_ = forced == "apple6"
         ? std::string("applegpu_g12p")
@@ -703,8 +780,6 @@ Device::Device() : device_(load_device()), residency_sets_(device_.get()) {
       max_mb_per_buffer_ = 40;
       break;
   }
-  max_ops_per_buffer_ = env::max_ops_per_buffer(max_ops_per_buffer_);
-  max_mb_per_buffer_ = env::max_mb_per_buffer(max_mb_per_buffer_);
 }
 
 Device::~Device() = default;
@@ -741,7 +816,7 @@ MTL::Library* Device::get_library(
 
 NS::SharedPtr<MTL::Library> Device::build_library_(
     const std::string& source_string,
-    const CompileOptions& compile_options) {
+    const fast::CompileOptions& compile_options) {
   auto pool = new_scoped_memory_pool();
 
   auto ns_code =
@@ -898,7 +973,7 @@ NS::SharedPtr<MTL::ComputePipelineState> Device::get_kernel_(
 
 MTL::Library* Device::get_library(
     const std::string& name,
-    const CompileOptions& compile_options,
+    const fast::CompileOptions& compile_options,
     const std::function<std::string(void)>& builder) {
   {
     std::shared_lock rlock(library_mtx_);
@@ -910,6 +985,12 @@ MTL::Library* Device::get_library(
   std::unique_lock wlock(library_mtx_);
   if (auto it = library_map_.find(name); it != library_map_.end()) {
     return it->second.get();
+  }
+
+  if (!config::get("MLX_METAL_RUNTIME_COMPILE", 1)) {
+    throw std::runtime_error(
+        "[metal::Device] Library " + name +
+        " is not loaded and runtime compilation is disabled.");
   }
 
   auto mtl_lib = build_library_(builder(), compile_options);
@@ -1140,6 +1221,38 @@ void reset() {
   barrier_count.store(0, std::memory_order_relaxed);
   encoder_count.store(0, std::memory_order_relaxed);
   scheduler::scheduler().reset_gpu_waits();
+}
+
+int gpu_core_count() {
+  static int count = []() {
+    int count = 0;
+#if TARGET_OS_OSX
+    io_iterator_t it;
+    if (IOServiceGetMatchingServices(
+            kIOMainPortDefault, IOServiceMatching("AGXAccelerator"), &it) !=
+        KERN_SUCCESS) {
+      return count;
+    }
+    while (io_object_t entry = IOIteratorNext(it)) {
+      CFTypeRef prop = IORegistryEntryCreateCFProperty(
+          entry, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+      if (prop) {
+        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+          CFNumberGetValue(
+              static_cast<CFNumberRef>(prop), kCFNumberIntType, &count);
+        }
+        CFRelease(prop);
+      }
+      IOObjectRelease(entry);
+      if (count > 0) {
+        break;
+      }
+    }
+    IOObjectRelease(it);
+#endif // TARGET_OS_OSX
+    return count;
+  }();
+  return count;
 }
 
 } // namespace mlx::core::metal

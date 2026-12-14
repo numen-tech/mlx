@@ -4,8 +4,16 @@
 #include <iomanip>
 #include <iostream>
 #include <sstream>
-#include <thread>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <pthread.h>
+#elif defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#else
+#include <thread>
+#endif
 
 #include "mlx/dtype_utils.h"
 #include "mlx/types/limits.h"
@@ -126,8 +134,14 @@ void set_printoptions(PrintOptions options) {
 }
 
 bool is_main_thread() {
+#if defined(__APPLE__)
+  return pthread_main_np() != 0;
+#elif defined(__linux__)
+  return syscall(SYS_gettid) == getpid();
+#else
   static auto main_thread_id = std::this_thread::get_id();
   return main_thread_id == std::this_thread::get_id();
+#endif
 }
 
 Dtype result_type(const std::vector<array>& arrays) {
@@ -291,6 +305,7 @@ std::ostream& operator<<(std::ostream& os, array a) {
 
 namespace env {
 
+// Kept by the fork (see utils.h); upstream reads through config::get.
 int get_var(const char* name, int default_value) {
   if (const char* buff_str = std::getenv(name)) {
     return atoi(buff_str);
@@ -344,14 +359,15 @@ finfo::finfo(Dtype dtype) : dtype(dtype) {
 }
 
 template <typename T>
-void set_iinfo_limits(int64_t& min, uint64_t& max) {
+void set_iinfo_limits(int& bits, int64_t& min, uint64_t& max) {
+  bits = 8 * sizeof(T);
   min = std::numeric_limits<T>::min();
   max = std::numeric_limits<T>::max();
 }
 
 iinfo::iinfo(Dtype dtype) : dtype(dtype) {
   dispatch_int_types(dtype, "[iinfo]", [&](auto type_tag) {
-    set_iinfo_limits<MLX_GET_TYPE(type_tag)>(min, max);
+    set_iinfo_limits<MLX_GET_TYPE(type_tag)>(bits, min, max);
   });
 }
 
