@@ -187,33 +187,33 @@ class TestUpstreamRoutes(mlx_tests.MLXTestCase):
     def test_sdpa_split_not_taken_by_a_shapeless_replay(self):
         # A shapeless compile traced at 4 query tokens (32 stacked rows, the
         # vector kernels) and replayed at 5 (40 rows, the split kernels' shape)
-        # reuses the op that was built: it does not move to the split kernels
-        # without their switch.
+        # reuses the op that was built: without the switch it stays on the
+        # vector kernel (one pass at 256 keys, which takes any row count).
         mx.random.seed(4)
         B, Hq, Hk, kL, D = 1, 16, 2, 256, 64
         k = (mx.random.normal((B, Hk, kL, D)) * 0.3).astype(mx.float16)
         v = (mx.random.normal((B, Hk, kL, D)) * 0.3).astype(mx.float16)
-        mx.eval(k, v)
+        q5 = (mx.random.normal((B, Hq, 5, D)) * 0.3).astype(mx.float16)
+        scale = D**-0.5
+        kr = mx.repeat(k.astype(mx.float32), Hq // Hk, axis=1)
+        vr = mx.repeat(v.astype(mx.float32), Hq // Hk, axis=1)
+        ref = (
+            mx.softmax((q5.astype(mx.float32) * scale) @ kr.swapaxes(-1, -2), axis=-1)
+            @ vr
+        )
+        mx.eval(k, v, q5, ref)
         fn = mx.compile(
-            lambda q: mx.fast.scaled_dot_product_attention(q, k, v, scale=D**-0.5),
+            lambda q: mx.fast.scaled_dot_product_attention(q, k, v, scale=scale),
             shapeless=True,
         )
         with env("MLX_SDPA_SPLIT", None):
             mx.eval(fn((mx.random.normal((B, Hq, 4, D)) * 0.3).astype(mx.float16)))
-            q5 = (mx.random.normal((B, Hq, 5, D)) * 0.3).astype(mx.float16)
-            mx.eval(q5)
-            mx.metal._kernel_trace_start()
-            try:
-                mx.eval(fn(q5))
-            except RuntimeError:
-                # The vector kernels refuse 40 rows, as before the split
-                # kernels existed.
-                pass
-            finally:
-                names = mx.metal._kernel_trace_stop()
+            out, names = traced(lambda: fn(q5))
         self.assertFalse(
             any("attention_split" in n or "sdpa_split" in n for n in names), names
         )
+        self.assertTrue(any(n.startswith("sdpa_vector") for n in names), names)
+        self.assertLess(rel_err(out, ref), 2e-2)
 
     def test_qmm_nax_staged_switch(self):
         if not self.nax:
