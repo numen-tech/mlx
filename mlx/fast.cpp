@@ -968,6 +968,8 @@ array scaled_dot_product_attention(
   const bool blocked_d512 = window_size <= 0 &&
       ScaledDotProductAttention::use_d512_prefill_route(
           q, k, v, has_arr_mask, do_causal, has_sinks, output_logsumexp, stream);
+  const bool split = ScaledDotProductAttention::use_split_route(
+      q, k, v, has_arr_mask, has_sinks, window_size, output_logsumexp, stream);
   if (blocked_d512 ||
       !ScaledDotProductAttention::use_fallback(
           q,
@@ -1006,7 +1008,8 @@ array scaled_dot_product_attention(
         window_size,
         output_logsumexp,
         force_fused,
-        blocked_d512);
+        blocked_d512,
+        split);
     if (output_logsumexp) {
       return array::make_arrays(
           {std::move(out_shape), Shape{q.shape(0), q.shape(1), q.shape(2), 1}},
@@ -1077,7 +1080,7 @@ bool ScaledDotProductAttention::is_equivalent(const Primitive& other) const {
       window_size_ == a_other.window_size_ &&
       output_logsumexp_ == a_other.output_logsumexp_ &&
       force_fused_ == a_other.force_fused_ &&
-      blocked_d512_ == a_other.blocked_d512_;
+      blocked_d512_ == a_other.blocked_d512_ && split_ == a_other.split_;
 }
 
 bool ScaledDotProductAttentionVJP::is_equivalent(const Primitive& other) const {

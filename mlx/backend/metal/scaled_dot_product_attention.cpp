@@ -86,18 +86,18 @@ bool use_nax_split(const array& q) {
 // ml-explore/mlx#4723's sdpa_split is carried off by default
 // (numen-tech/gemma4-qat#1696): it moves a query of up to 8 tokens off the
 // vector kernels (or the unfused path), which changes the result's low bits.
-// MLX_SDPA_SPLIT=1 takes it. Read when the op is built (has_fused_kernel),
-// last, for a call that passes the shape test (no caching). Version:
-// kUpstreamRoutesVersion (device.h).
+// MLX_SDPA_SPLIT=1 takes it. Read when the op is built (has_fused_kernel and
+// use_split_route), last, for a call that passes the shape test (no caching).
+// Version: kUpstreamRoutesVersion (device.h).
 inline bool sdpa_split_enabled() {
   const char* v = std::getenv("MLX_SDPA_SPLIT");
   return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
 // Queries of up to 8 tokens whose heads sharing a KV head stack to more than
-// the vector kernels' 32 rows. No vector kernel serves such a call, so one
-// that reaches eval_gpu was built for the split kernels: eval_gpu asks this,
-// not the switch.
+// the vector kernels' 32 rows. eval_gpu takes the split kernels for an op
+// that was built for them (split_) and still has this shape; it does not read
+// the switch again.
 bool split_shape(
     const array& q,
     const array& k,
@@ -2023,6 +2023,19 @@ bool ScaledDotProductAttention::use_fallback(
   return query_head_dim == value_head_dim && query_head_dim == 192;
 }
 
+bool ScaledDotProductAttention::use_split_route(
+    const array& q,
+    const array& k,
+    const array& v,
+    bool has_arr_mask,
+    bool has_sinks,
+    int window_size,
+    bool output_logsumexp,
+    Stream s) {
+  return use_split(
+      q, k, v, has_arr_mask, has_sinks, window_size, output_logsumexp, s);
+}
+
 bool ScaledDotProductAttention::use_d512_prefill_route(
     const array& q,
     const array& k,
@@ -2135,8 +2148,9 @@ void ScaledDotProductAttention::eval_gpu(
     sdpa_simt(s, d, q, k, v, o, scale_);
   }
 
-  // Upstream's split kernels: a call built under their switch (split_shape).
-  else if (split_shape(
+  // Upstream's split kernels: a call built under their switch (split_).
+  else if (split_ &&
+           split_shape(
                q_pre,
                k_pre,
                v_pre,

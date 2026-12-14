@@ -35,19 +35,12 @@ class MLX_API Scheduler {
   void check_error(Stream s);
 
   void notify_new_task(const Stream& stream) {
-    if (stream.device == Device::gpu) {
-      n_active_gpu_tasks_.fetch_add(1);
-    }
-    n_active_tasks_.fetch_add(1);
+    n_active_.fetch_add(task_word(stream));
   }
 
   void notify_task_completion(const Stream& stream) {
-    // The GPU count first: a waiter woken by the total reads it afterwards.
-    if (stream.device == Device::gpu) {
-      n_active_gpu_tasks_.fetch_sub(1);
-    }
-    n_active_tasks_.fetch_sub(1);
-    n_active_tasks_.notify_all();
+    n_active_.fetch_sub(task_word(stream));
+    n_active_.notify_all();
   }
 
   // Block the caller when too many tasks or too much memory is in flight.
@@ -68,8 +61,22 @@ class MLX_API Scheduler {
 
   StreamThread& get_thread(Stream s);
 
-  std::atomic<int> n_active_tasks_{0};
-  std::atomic<int> n_active_gpu_tasks_{0};
+  // Fork: the tasks in flight and, in the high half, those of them on a GPU
+  // stream, in one word, so that a waiter reads the two together and counts a
+  // wait as a GPU wait exactly when a GPU task completed during it (as under
+  // the mutex this replaced; ml-explore/mlx#4882 made the count atomic).
+  static constexpr int64_t kGpuTask = int64_t(1) << 32;
+  static int64_t task_word(const Stream& stream) {
+    return stream.device == Device::gpu ? kGpuTask + 1 : 1;
+  }
+  static int n_tasks(int64_t word) {
+    return static_cast<int>(word & (kGpuTask - 1));
+  }
+  static int n_gpu_tasks(int64_t word) {
+    return static_cast<int>(word >> 32);
+  }
+
+  std::atomic<int64_t> n_active_{0};
   std::atomic<uint64_t> gpu_waits_{0};
   std::unordered_map<int, std::unique_ptr<StreamThread>> threads_;
   std::shared_mutex threads_mtx_;

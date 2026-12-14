@@ -227,6 +227,20 @@ def _other_cases():
 
         cases.append((f"dense_matmul_M{M}_N16", dense))
 
+    for M in (4, 32):
+        # An unscaled qqmm: on other GPUs 32 rows take a matrix-matrix kernel
+        # (ml-explore/mlx#4796); the forced route keeps the vector kernels.
+        def qqmm(M=M):
+            r = _rng(M + 7)
+            x = mx.array(r.standard_normal((M, 1024)).astype(np.float32)).astype(
+                mx.float16
+            )
+            w = mx.array(r.standard_normal((1024, 1024)).astype(np.float32) * 0.05)
+            wq, scales = mx.quantize(w, mode="mxfp4")
+            return mx.qqmm(x, wq, scales, mode="mxfp4")
+
+        cases.append((f"qqmm_mxfp4_M{M}", qqmm))
+
     for L in (1, 4, 8, 32, 33):
         # GDN depthwise causal conv1d: state(3) + chunk, width 4, 6144 channels.
         def conv(L=L):

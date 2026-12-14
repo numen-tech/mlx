@@ -60,6 +60,8 @@ class TestUpstreamRoutes(mlx_tests.MLXTestCase):
         self.nax = mx.metal.is_nax_available()
         arch = mx.metal.device_info()["architecture"]
         self.ultra = arch.endswith("d")
+        digits = "".join(c for c in arch.rsplit("g", 1)[-1] if c.isdigit())
+        self.gen = int(digits) if digits else 0
 
     def _qmm(self, x, wq, scales, biases=None, **kw):
         return lambda: mx.quantized_matmul(x, wq, scales, biases, transpose=True, **kw)
@@ -90,10 +92,12 @@ class TestUpstreamRoutes(mlx_tests.MLXTestCase):
             out, names = traced(call)
             self.assertEqual(took_mma(names), not self.nax and not self.ultra, names)
             self.assertLess(rel_err(out, ref), 2e-3)
-        # Level 2 is upstream's rule: also qmv_nax with NAX (K >= 1024 here).
+        # Level 2 is upstream's rule: also qmv_nax with NAX (K >= 1024 here);
+        # without NAX an Ultra of generation 15 or later needs N and K of 4096.
+        big_only = not self.nax and self.ultra and self.gen >= 15
         with env("MLX_QMV_MMA", "2"):
             out, names = traced(call)
-            self.assertEqual(took_mma(names), not self.ultra, names)
+            self.assertEqual(took_mma(names), not big_only, names)
             if self.nax:
                 self.assertTrue(any("_qmv_nax_" in n for n in names), names)
             self.assertLess(rel_err(out, ref), 2e-3)
@@ -106,7 +110,7 @@ class TestUpstreamRoutes(mlx_tests.MLXTestCase):
             )
             ib_ref = x.astype(mx.float32) @ ib_ref_w.T
             out, names = traced(ib_call)
-            if self.nax or self.ultra:
+            if self.nax or big_only:
                 self.assertFalse(took_mma(names), names)
             else:
                 self.assertTrue(any(n.endswith("_ib") and "_qmv_mma_" in n for n in names), names)
@@ -170,6 +174,47 @@ class TestUpstreamRoutes(mlx_tests.MLXTestCase):
         self.assertFalse(took_split(names), names)
         self.assertTrue(mx.array_equal(base, again).item())
 
+        # The route is decided when the op is built: an op built under the
+        # switch keeps the split kernels after the switch is gone.
+        with env("MLX_SDPA_SPLIT", "1"):
+            pending = call()
+        mx.metal._kernel_trace_start()
+        mx.eval(pending)
+        names = mx.metal._kernel_trace_stop()
+        self.assertTrue(took_split(names), names)
+        self.assertTrue(mx.array_equal(pending, out).item())
+
+    def test_sdpa_split_not_taken_by_a_shapeless_replay(self):
+        # A shapeless compile traced at 4 query tokens (32 stacked rows, the
+        # vector kernels) and replayed at 5 (40 rows, the split kernels' shape)
+        # reuses the op that was built: it does not move to the split kernels
+        # without their switch.
+        mx.random.seed(4)
+        B, Hq, Hk, kL, D = 1, 16, 2, 256, 64
+        k = (mx.random.normal((B, Hk, kL, D)) * 0.3).astype(mx.float16)
+        v = (mx.random.normal((B, Hk, kL, D)) * 0.3).astype(mx.float16)
+        mx.eval(k, v)
+        fn = mx.compile(
+            lambda q: mx.fast.scaled_dot_product_attention(q, k, v, scale=D**-0.5),
+            shapeless=True,
+        )
+        with env("MLX_SDPA_SPLIT", None):
+            mx.eval(fn((mx.random.normal((B, Hq, 4, D)) * 0.3).astype(mx.float16)))
+            q5 = (mx.random.normal((B, Hq, 5, D)) * 0.3).astype(mx.float16)
+            mx.eval(q5)
+            mx.metal._kernel_trace_start()
+            try:
+                mx.eval(fn(q5))
+            except RuntimeError:
+                # The vector kernels refuse 40 rows, as before the split
+                # kernels existed.
+                pass
+            finally:
+                names = mx.metal._kernel_trace_stop()
+        self.assertFalse(
+            any("attention_split" in n or "sdpa_split" in n for n in names), names
+        )
+
     def test_qmm_nax_staged_switch(self):
         if not self.nax:
             self.skipTest("NAX only")
@@ -199,6 +244,29 @@ class TestUpstreamRoutes(mlx_tests.MLXTestCase):
                 out, names = traced(call)
                 self.assertTrue(staged(names), names)
                 self.assertLess(rel_err(out, ref), 2e-3)
+
+        # One 64 x 64 output tile over K = 2048: under the switch the staged
+        # split-K kernel itself, 4 partitions on any core count.
+        N = 64
+        w = mx.random.normal((N, K)) * 0.05
+        wq, scales, biases = mx.quantize(w, group_size=64, bits=4)
+        w_hat = mx.dequantize(wq, scales, biases, group_size=64, bits=4)
+        s16, b16 = scales.astype(mx.float16), biases.astype(mx.float16)
+        x = (mx.random.normal((64, K)) * 0.5).astype(mx.float16)
+        ref = x.astype(mx.float32) @ w_hat.T
+        mx.eval(wq, s16, b16, x, ref)
+        call = self._qmm(x, wq, s16, b16, group_size=64, bits=4)
+
+        def split(names):
+            return any("_qmm_t_nax_splitk_" in n for n in names)
+
+        with env("MLX_QMM_NAX_STAGED", None):
+            _, names = traced(call)
+            self.assertFalse(split(names), names)
+        with env("MLX_QMM_NAX_STAGED", "1"):
+            out, names = traced(call)
+            self.assertTrue(split(names), names)
+            self.assertLess(rel_err(out, ref), 2e-3)
 
     def test_gated_delta_chunk_default_follows_each_call(self):
         # The chunk default depends on T. config::get stores the first value it

@@ -3656,8 +3656,10 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   int M = non_batched ? x.size() / K : x.shape(-2);
   int N = out.shape(-1);
 
-  // Use the quantized_matmul routes, which do not take a global scale.
-  if (!has_global_scales) {
+  // Use the quantized_matmul routes, which do not take a global scale. Apple6
+  // has no matrix-matrix kernel for them (gpu_family.h): it keeps the vector
+  // route every unscaled product took before ml-explore/mlx#4796.
+  if (!has_global_scales && !d.is_apple6()) {
     dispatch_qmm_t(
         x,
         w_q,
@@ -3675,7 +3677,8 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         mode_);
     return;
   }
-  if (w_quantized && non_batched && (x.dtype() == bfloat16) && (K % 32 == 0) &&
+  if (has_global_scales && w_quantized && non_batched &&
+      (x.dtype() == bfloat16) && (K % 32 == 0) &&
       (M >= get_qmv_batch_limit(K, N, d))) {
     qmm(x,
         w_q,

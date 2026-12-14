@@ -707,6 +707,18 @@ bool ScaledDotProductAttention::use_d512_prefill_route(
   return false;
 }
 
+bool ScaledDotProductAttention::use_split_route(
+    const array& q,
+    const array& k,
+    const array& v,
+    bool has_arr_mask,
+    bool has_sinks,
+    int window_size,
+    bool output_logsumexp,
+    Stream s) {
+  return false;
+}
+
 bool ScaledDotProductAttention::supports_bool_mask() {
   return false;
 }

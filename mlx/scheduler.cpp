@@ -93,7 +93,7 @@ struct StreamThread {
 };
 
 void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
-  int n = n_active_tasks_.load();
+  int n = n_tasks(n_active_.load());
   // Fork: the limit is env::max_active_tasks() (MLX_MAX_ACTIVE_TASKS, 10
   // unset, upstream's constant; numen-tech/gemma4-qat#2311).
   if (n <= env::max_active_tasks() &&
@@ -108,16 +108,18 @@ void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
   }
   // Wait for one task to finish, repeat while memory is above the limit
   do {
-    int n_old = n = n_active_tasks_.load();
-    if (n_old > 1) {
-      int n_gpu_old = n_active_gpu_tasks_.load();
-      while (n >= n_old) {
-        n_active_tasks_.wait(n);
-        n = n_active_tasks_.load();
+    int64_t old = n_active_.load();
+    int64_t now = old;
+    n = n_tasks(old);
+    if (n > 1) {
+      while (n_tasks(now) >= n_tasks(old)) {
+        n_active_.wait(now);
+        now = n_active_.load();
       }
+      n = n_tasks(now);
       // Fork: count the wait only when a GPU task completed during it
       // (metal::Counters.waits, numen-tech/gemma4-qat#181).
-      if (n_active_gpu_tasks_.load() < n_gpu_old) {
+      if (n_gpu_tasks(now) < n_gpu_tasks(old)) {
         gpu_waits_.fetch_add(1, std::memory_order_relaxed);
       }
     }
