@@ -276,7 +276,8 @@ class ScaledDotProductAttention : public Custom {
       int window_size,
       bool output_logsumexp,
       bool force_fused,
-      bool blocked_d512 = false)
+      bool blocked_d512 = false,
+      bool split = false)
       : Custom(stream, std::move(fallback)),
         scale_(scale),
         do_causal_(do_causal),
@@ -284,7 +285,8 @@ class ScaledDotProductAttention : public Custom {
         window_size_(window_size),
         output_logsumexp_(output_logsumexp),
         force_fused_(force_fused),
-        blocked_d512_(blocked_d512) {}
+        blocked_d512_(blocked_d512),
+        split_(split) {}
 
   static bool use_fallback(
       const array& q,
@@ -310,6 +312,18 @@ class ScaledDotProductAttention : public Custom {
       bool has_arr_mask,
       bool do_causal,
       bool has_sinks,
+      bool output_logsumexp,
+      Stream s);
+  // Whether upstream's split kernels (ml-explore/mlx#4723, off unless
+  // MLX_SDPA_SPLIT=1) take this call; read when the op is built and kept in
+  // split_.
+  static bool use_split_route(
+      const array& q,
+      const array& k,
+      const array& v,
+      bool has_arr_mask,
+      bool has_sinks,
+      int window_size,
       bool output_logsumexp,
       Stream s);
 
@@ -340,7 +354,8 @@ class ScaledDotProductAttention : public Custom {
         window_size_,
         output_logsumexp_,
         force_fused_,
-        blocked_d512_);
+        blocked_d512_,
+        split_);
   }
 
  private:
@@ -354,6 +369,10 @@ class ScaledDotProductAttention : public Custom {
   // function keeps the path it was built with; eval_gpu still re-checks the
   // shape before taking the blocked path.
   bool blocked_d512_;
+  // The same for upstream's split kernels: a shapeless compile replayed at
+  // another shape, or the switch changing before the eval, does not move a
+  // call built for the vector kernels onto them.
+  bool split_;
 };
 
 class ScaledDotProductAttentionVJP : public Custom {
@@ -523,12 +542,47 @@ class Quantize : public Custom {
 
 using ScalarArg = std::variant<bool, int, float>;
 
+// Fork (numen-tech/gemma4-qat#189): the most generated sources one custom
+// kernel function keeps; its memo is cleared when full.
+inline constexpr size_t metal_kernel_max_cached_variants = 64;
+
 class CustomKernel : public Primitive {
  public:
   CustomKernel(
       Stream stream,
       std::string name,
       std::string source,
+      size_t source_hash,
+      std::tuple<int, int, int> grid,
+      std::tuple<int, int, int> threadgroup,
+      std::vector<std::tuple<bool, bool, bool>> shape_infos,
+      bool ensure_row_contiguous,
+      std::optional<float> init_value,
+      std::vector<ScalarArg> scalar_arguments,
+      bool is_precompiled,
+      int shared_memory,
+      CompileOptions::Data compile_options = {})
+      : CustomKernel(
+            stream,
+            std::move(name),
+            std::make_shared<const std::string>(std::move(source)),
+            source_hash,
+            grid,
+            threadgroup,
+            std::move(shape_infos),
+            ensure_row_contiguous,
+            init_value,
+            std::move(scalar_arguments),
+            is_precompiled,
+            shared_memory,
+            compile_options) {}
+
+  // Fork: kernels built from one generated source share it, so a call does
+  // not copy the source into its primitive.
+  CustomKernel(
+      Stream stream,
+      std::string name,
+      std::shared_ptr<const std::string> source,
       size_t source_hash,
       std::tuple<int, int, int> grid,
       std::tuple<int, int, int> threadgroup,
@@ -565,7 +619,7 @@ class CustomKernel : public Primitive {
   auto state() const {
     return std::make_tuple(
         name_,
-        source_,
+        *source_,
         source_hash_,
         grid_,
         threadgroup_,
@@ -578,9 +632,13 @@ class CustomKernel : public Primitive {
         compile_options_);
   }
 
+  const std::shared_ptr<const std::string>& shared_source() const {
+    return source_;
+  }
+
  private:
   std::string name_;
-  std::string source_;
+  std::shared_ptr<const std::string> source_;
   size_t source_hash_;
   std::tuple<int, int, int> grid_;
   std::tuple<int, int, int> threadgroup_;

@@ -139,7 +139,8 @@ CustomKernelFunction cuda_kernel(
   }
 
   return [=,
-          cache = std::make_shared<GeneratedSourceCache>(),
+          cache = std::make_shared<GeneratedSourceCache>(
+              metal_kernel_max_cached_variants),
           shape_infos = std::move(shape_infos)](
              const std::vector<array>& inputs,
              const std::vector<Shape>& output_shapes,
@@ -181,7 +182,8 @@ CustomKernelFunction cuda_kernel(
     std::string kernel_name =
         "custom_kernel_" + name + template_arguments_hash(template_args);
 
-    const auto& [kernel_source, source_hash] = cache->get(kernel_name, [&] {
+    auto generated = cache->get(
+        generated_source_key(kernel_name, template_args), [&] {
       return build_kernel(
           kernel_name,
           header,
@@ -198,7 +200,7 @@ CustomKernelFunction cuda_kernel(
       std::cout << "Generated source code for `" << kernel_name
                 << "`:" << std::endl
                 << "```" << std::endl
-                << kernel_source << std::endl
+                << *generated.source << std::endl
                 << "```" << std::endl;
     }
 
@@ -208,8 +210,8 @@ CustomKernelFunction cuda_kernel(
         std::make_shared<CustomKernel>(
             s,
             std::move(kernel_name),
-            kernel_source,
-            source_hash,
+            std::move(generated.source),
+            generated.hash,
             grid,
             threadgroup,
             shape_infos,
@@ -300,7 +302,7 @@ void CustomKernel::eval_gpu(
       module_name,
       [&]() {
         return std::make_tuple(
-            is_precompiled_, source_, std::vector{kernel_name});
+            is_precompiled_, *source_, std::vector{kernel_name});
       },
       false);
 

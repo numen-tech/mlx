@@ -201,6 +201,18 @@ std::string write_template(
 
 } // namespace
 
+std::string generated_source_key(
+    const std::string& kernel_name,
+    const std::vector<std::pair<std::string, TemplateArg>>& template_args) {
+  std::string key = kernel_name;
+  for (const auto& [name, arg] : template_args) {
+    // No identifier holds a space.
+    key += ' ';
+    key += name;
+  }
+  return key;
+}
+
 std::string template_arguments_hash(
     const std::vector<std::pair<std::string, TemplateArg>>& template_args) {
   if (template_args.empty()) {
@@ -283,7 +295,8 @@ CustomKernelFunction metal_kernel(
   }
 
   return [=,
-          cache = std::make_shared<GeneratedSourceCache>(),
+          cache = std::make_shared<GeneratedSourceCache>(
+              metal_kernel_max_cached_variants),
           shape_infos = std::move(shape_infos),
           attributes = std::move(attributes)](
              const std::vector<array>& inputs,
@@ -331,7 +344,8 @@ CustomKernelFunction metal_kernel(
       kernel_name += get_type_string(dtype);
     }
 
-    const auto& [kernel_source, source_hash] = cache->get(kernel_name, [&] {
+    auto generated = cache->get(
+        generated_source_key(kernel_name, template_args), [&] {
       std::string kernel_source = write_signature(
           kernel_name,
           header,
@@ -361,7 +375,7 @@ CustomKernelFunction metal_kernel(
     if (verbose) {
       std::cout << "Generated source code for `" << name << "`:" << std::endl
                 << "```" << std::endl
-                << kernel_source << std::endl
+                << *generated.source << std::endl
                 << "```" << std::endl;
     }
 
@@ -371,8 +385,8 @@ CustomKernelFunction metal_kernel(
         std::make_shared<CustomKernel>(
             s,
             std::move(kernel_name),
-            kernel_source,
-            source_hash,
+            std::move(generated.source),
+            generated.hash,
             grid,
             threadgroup,
             shape_infos,
