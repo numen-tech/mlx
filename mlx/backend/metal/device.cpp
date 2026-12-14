@@ -409,7 +409,7 @@ void CommandEncoder::set_input_array(
     buffer_sizes_ += a.data_size();
   }
 #ifndef NDEBUG
-  if (a.data_shared_ptr()->is_owned()) {
+  if (allocator::verify_graph_enabled() && a.data_shared_ptr()->is_owned()) {
     registered_data_ptrs_.push_back(a.buffer().raw_ptr());
   }
 #endif
@@ -434,7 +434,7 @@ void CommandEncoder::set_output_array(
 void CommandEncoder::register_output_array(const array& a) {
   all_outputs_.insert(a.buffer().ptr());
 #ifndef NDEBUG
-  if (a.data_shared_ptr()->is_owned()) {
+  if (allocator::verify_graph_enabled() && a.data_shared_ptr()->is_owned()) {
     registered_data_ptrs_.push_back(a.buffer().raw_ptr());
   }
 #endif
@@ -674,14 +674,14 @@ void CommandEncoder::verify_graph(
     const char* primitive_name,
     const std::vector<array>& inputs,
     const std::vector<array>& outputs) {
-  // Fork (numen-tech/gemma4-qat#1696): off unless MLX_VERIFY_GRAPH=1, read
-  // once. After every primitive the check (ml-explore/mlx#4711) looks up each
-  // pointer the open command buffer has registered and compares each of its
-  // temporaries, so a buffer of n primitives costs n^2. A host that lifts the
-  // per-buffer op limit (a 3,300-dispatch step in one buffer) ran 40 times
-  // slower in a build with asserts on.
-  static const bool enabled = env::get_var("MLX_VERIFY_GRAPH", 0) != 0;
-  if (exiting_ || !enabled) {
+  // Fork (numen-tech/gemma4-qat#1696): off unless MLX_VERIFY_GRAPH=1
+  // (allocator::verify_graph_enabled). After every primitive the check
+  // (ml-explore/mlx#4711) looks up each pointer the open command buffer has
+  // registered and compares each of its temporaries, so a buffer of n
+  // primitives costs n^2. A host that lifts the per-buffer op limit (a
+  // 3,300-dispatch step in one buffer) ran 40 times slower in a build without
+  // NDEBUG.
+  if (exiting_ || !allocator::verify_graph_enabled()) {
     return;
   }
   if (allocator::allocator().has_invalid_memory(registered_data_ptrs_)) {

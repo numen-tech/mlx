@@ -182,7 +182,9 @@ Buffer MetalAllocator::malloc(size_t size) {
 
   Buffer buffer(static_cast<void*>(buf));
 #ifndef NDEBUG
-  track_allocation(buffer.raw_ptr(), size);
+  if (allocator::verify_graph_enabled()) {
+    track_allocation(buffer.raw_ptr(), size);
+  }
 #endif
   return buffer;
 }
@@ -199,7 +201,9 @@ void MetalAllocator::free(Buffer buffer) {
   }
 
 #ifndef NDEBUG
-  untrack_allocation(buffer.raw_ptr());
+  if (allocator::verify_graph_enabled()) {
+    untrack_allocation(buffer.raw_ptr());
+  }
 #endif
 
   std::unique_lock lk(mutex_);

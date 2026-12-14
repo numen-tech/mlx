@@ -85,6 +85,16 @@ class MLX_API Allocator {
 
 MLX_API Allocator& allocator();
 
+#ifndef NDEBUG
+// Fork (numen-tech/gemma4-qat#1696): whether the debug-time graph verification
+// (ml-explore/mlx#4711) and the bookkeeping it reads run: only with
+// MLX_VERIFY_GRAPH=1, read once. A build without NDEBUG is not only a
+// developer's: the Swift package compiles its Release configuration without
+// it. There the verification cost n^2 in the primitives of a command buffer,
+// and its bookkeeping a map update on every allocation and free.
+MLX_API bool verify_graph_enabled();
+#endif
+
 // Whether the active memory is above the memory limit.
 MLX_API bool over_memory_limit();
 
