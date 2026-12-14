@@ -674,7 +674,14 @@ void CommandEncoder::verify_graph(
     const char* primitive_name,
     const std::vector<array>& inputs,
     const std::vector<array>& outputs) {
-  if (exiting_) {
+  // Fork (numen-tech/gemma4-qat#1696): off unless MLX_VERIFY_GRAPH=1, read
+  // once. After every primitive the check (ml-explore/mlx#4711) looks up each
+  // pointer the open command buffer has registered and compares each of its
+  // temporaries, so a buffer of n primitives costs n^2. A host that lifts the
+  // per-buffer op limit (a 3,300-dispatch step in one buffer) ran 40 times
+  // slower in a build with asserts on.
+  static const bool enabled = env::get_var("MLX_VERIFY_GRAPH", 0) != 0;
+  if (exiting_ || !enabled) {
     return;
   }
   if (allocator::allocator().has_invalid_memory(registered_data_ptrs_)) {
