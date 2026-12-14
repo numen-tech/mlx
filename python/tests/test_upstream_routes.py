@@ -299,37 +299,146 @@ class TestUpstreamRoutes(mlx_tests.MLXTestCase):
         self.assertNotIn("seq_gated_delta", many)
         self.assertIn("seq_gated_delta", one_again)
 
-    def test_d256_mid_rows_keep_generation_19_unfused(self):
-        # ml-explore/mlx#4893's rule is taken (512 to 1,023 causal rows at head
-        # dim 256 run the fused NAX kernel) except on GPU generation 19
-        # (numen-tech/gemma4-qat#1102). The architecture string is read once, so
-        # each generation gets its own process; only a NAX GPU can run this.
+    # ml-explore/mlx#4893's two rules, each in a process of its own: the
+    # architecture string is read once. `D` is the head dim, `H` the heads and
+    # `MASK` what the call passes. The fused kernel is the d-split one.
+    _NAX_FUSED_SCRIPT = textwrap.dedent(
+        """
+        import mlx.core as mx
+        D, H, L, MASK = {D}, {H}, {L}, {MASK!r}
+        q = (mx.random.normal((1, H, L, D)) * 0.3).astype(mx.float16)
+        k = (mx.random.normal((1, H, L, D)) * 0.3).astype(mx.float16)
+        mx.eval(q, k)
+        if MASK == "array":
+            # Not causal, so a causal substitution would show in the output.
+            mask = mx.random.uniform(shape=(L, L)) > 0.3
+            mask = mask | mx.eye(L, dtype=mx.bool_)
+            mx.eval(mask)
+        else:
+            mask = MASK
+        o = mx.fast.scaled_dot_product_attention(q, k, k, scale=D**-0.5, mask=mask)
+        mx.metal._kernel_trace_start()
+        mx.eval(o)
+        names = mx.metal._kernel_trace_stop()
+        fused = any(n.startswith("steel_attention_dsplit_float16_") and f"_bd{{D}}_" in n for n in names)
+        print("FUSED" if fused else "UNFUSED")
+        """
+    )
+
+    def _nax_fused_route(self, arch, value, **shape):
+        e = dict(os.environ, MLX_METAL_GPU_ARCH=arch)
+        e.pop("MLX_DISABLE_NAX", None)
+        e.pop("MLX_METAL_NAX", None)
+        e.pop("MLX_SDPA_NAX_FUSED", None)
+        if value is not None:
+            e["MLX_SDPA_NAX_FUSED"] = value
+        out = subprocess.run(
+            [sys.executable, "-c", self._NAX_FUSED_SCRIPT.format(**shape)],
+            env=e,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return out.stdout.strip()
+
+    def test_sdpa_nax_fused_switch(self):
+        # ml-explore/mlx#4893's rules are off by default and taken by
+        # MLX_SDPA_NAX_FUSED=1, except on GPU generation 19 (numen-tech/
+        # gemma4-qat#1102, #2961): head dim 256 at 512 rows (causal and array
+        # mask; below the 1,024 rows the d-split kernel always took) and head
+        # dim 512 at 1,024 rows and 1,024 query blocks with an array mask (a
+        # causal call took its kernel before). Only a NAX GPU can run this.
         if not self.nax:
             self.skipTest("NAX only")
-        script = textwrap.dedent(
-            """
-            import mlx.core as mx
-            q = (mx.random.normal((1, 8, 512, 256)) * 0.3).astype(mx.float16)
-            k = (mx.random.normal((1, 8, 512, 256)) * 0.3).astype(mx.float16)
-            mx.eval(q, k)
+        cases = {
+            # name: (shape, {(architecture, switch): route})
+            "d256-causal": (
+                dict(D=256, H=8, L=512, MASK="causal"),
+                {
+                    ("applegpu_g18p", None): "UNFUSED",
+                    ("applegpu_g18p", "0"): "UNFUSED",
+                    ("applegpu_g18p", "1"): "FUSED",
+                    ("applegpu_g19p", "1"): "UNFUSED",
+                    ("applegpu_g20p", None): "UNFUSED",
+                    ("applegpu_g20p", "1"): "FUSED",
+                },
+            ),
+            "d256-array-mask": (
+                dict(D=256, H=8, L=512, MASK="array"),
+                {
+                    ("applegpu_g18p", None): "UNFUSED",
+                    ("applegpu_g18p", "1"): "FUSED",
+                    ("applegpu_g19p", "1"): "UNFUSED",
+                },
+            ),
+            # 1,024 rows were the d-split kernel's before #4893: unchanged.
+            "d256-1024-causal": (
+                dict(D=256, H=8, L=1024, MASK="causal"),
+                {
+                    ("applegpu_g18p", None): "FUSED",
+                    ("applegpu_g18p", "1"): "FUSED",
+                },
+            ),
+            "d512-array-mask": (
+                dict(D=512, H=32, L=1024, MASK="array"),
+                {
+                    ("applegpu_g18p", None): "UNFUSED",
+                    ("applegpu_g18p", "1"): "FUSED",
+                    ("applegpu_g19p", "1"): "UNFUSED",
+                    ("applegpu_g20p", None): "UNFUSED",
+                    ("applegpu_g20p", "1"): "FUSED",
+                },
+            ),
+            # A causal call took the d512 kernel before #4893, and still does
+            # on every generation, switch or no switch.
+            "d512-causal": (
+                dict(D=512, H=32, L=1024, MASK="causal"),
+                {
+                    ("applegpu_g18p", None): "FUSED",
+                    ("applegpu_g18p", "1"): "FUSED",
+                    ("applegpu_g19p", None): "FUSED",
+                },
+            ),
+        }
+        for name, (shape, routes) in cases.items():
+            for (arch, value), want in routes.items():
+                with self.subTest(case=name, arch=arch, switch=value):
+                    self.assertEqual(self._nax_fused_route(arch, value, **shape), want)
+
+    def test_sdpa_nax_fused_is_decided_when_the_op_is_built(self):
+        # An op built with the switch on keeps the fused kernel after the
+        # switch is gone, and one built without it stays unfused when the
+        # switch comes later: the decision is not read at eval.
+        if not self.nax:
+            self.skipTest("NAX only")
+        if self.gen == 19:
+            self.skipTest("generation 19 keeps today's routes")
+        mx.random.seed(6)
+        q = (mx.random.normal((1, 8, 512, 256)) * 0.3).astype(mx.float16)
+        k = (mx.random.normal((1, 8, 512, 256)) * 0.3).astype(mx.float16)
+        mx.eval(q, k)
+
+        def build():
+            return mx.fast.scaled_dot_product_attention(
+                q, k, k, scale=1 / 16, mask="causal"
+            )
+
+        def run(op):
             mx.metal._kernel_trace_start()
-            o = mx.fast.scaled_dot_product_attention(q, k, k, scale=1 / 16, mask="causal")
-            mx.eval(o)
-            names = mx.metal._kernel_trace_stop()
-            print("FUSED" if any(n.startswith("steel_attention") for n in names) else "UNFUSED")
-            """
-        )
-        expected = {"applegpu_g18p": "FUSED", "applegpu_g19p": "UNFUSED", "applegpu_g20p": "FUSED"}
-        for arch, want in expected.items():
-            with self.subTest(arch=arch):
-                e = dict(os.environ, MLX_METAL_GPU_ARCH=arch)
-                e.pop("MLX_DISABLE_NAX", None)
-                e.pop("MLX_METAL_NAX", None)
-                out = subprocess.run(
-                    [sys.executable, "-c", script], env=e, capture_output=True, text=True
-                )
-                self.assertEqual(out.returncode, 0, out.stderr)
-                self.assertEqual(out.stdout.strip(), want)
+            mx.eval(op)
+            return any(
+                n.startswith("steel_attention_dsplit_")
+                for n in mx.metal._kernel_trace_stop()
+            )
+
+        with env("MLX_SDPA_NAX_FUSED", "1"):
+            on = build()
+        with env("MLX_SDPA_NAX_FUSED", None):
+            off = build()
+        with env("MLX_SDPA_NAX_FUSED", "1"):
+            self.assertFalse(run(off))
+        with env("MLX_SDPA_NAX_FUSED", None):
+            self.assertTrue(run(on))
 
 
 if __name__ == "__main__":

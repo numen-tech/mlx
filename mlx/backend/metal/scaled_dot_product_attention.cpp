@@ -94,6 +94,20 @@ inline bool sdpa_split_enabled() {
   return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
+// ml-explore/mlx#4893's fused attention rules (head dim 256 from 512 query rows
+// in half precision, head dim 512 with an array mask) are carried off by
+// default (numen-tech/gemma4-qat#1696, #2961): they send Gemma 4's sliding
+// layers' prefill to another kernel, which changes a greedy output on the M5
+// iPad. MLX_SDPA_NAX_FUSED=1 takes them, except on GPU generation 19, which
+// keeps today's routes (numen-tech/gemma4-qat#1102). Read when the op is
+// built, last, for a call that passes the shape tests (no caching). Version:
+// kUpstreamRoutesVersion (device.h).
+inline bool sdpa_nax_fused_taken(Stream s) {
+  const char* v = std::getenv("MLX_SDPA_NAX_FUSED");
+  return v != nullptr && std::strcmp(v, "1") == 0 &&
+      metal::device(s.device).get_architecture_gen() != 19;
+}
+
 // Queries of up to 8 tokens whose heads sharing a KV head stack to more than
 // the vector kernels' 32 rows. eval_gpu takes the split kernels for an op
 // that was built for them (split_) and still has this shape; it does not read
@@ -1982,22 +1996,20 @@ bool ScaledDotProductAttention::use_fallback(
       return false;
     }
 
-    // Fork: GPU generation 19 (the iPhone 18 series) keeps the routes it had
-    // before v0.32.5, until its NAX attention trap is explained
-    // (numen-tech/gemma4-qat#1102): no d-split kernel at 512 to 1023 rows, and
-    // no d512 kernel for a call with an array mask.
-    const bool gen19 = metal::device(s.device).get_architecture_gen() == 19;
-
-    if (!gen19 && query_head_dim == 256 &&
+    // Fork (numen-tech/gemma4-qat#1696, #2961): ml-explore/mlx#4893's two
+    // rules are off unless MLX_SDPA_NAX_FUSED=1 (sdpa_nax_fused_taken): a call
+    // takes the route it took before v0.32.5, the d-split kernel from 1,024
+    // rows and the d512 kernel for a causal call with no array mask.
+    if (query_head_dim == 256 && query_sequence_length >= 512 &&
         (q.dtype() == float16 || q.dtype() == bfloat16) &&
-        query_sequence_length >= 512 && int64_t(q.shape(0)) * q.shape(1) >= 8) {
+        int64_t(q.shape(0)) * q.shape(1) >= 8 && sdpa_nax_fused_taken(s)) {
       return false;
     }
 
     int64_t query_blocks =
         int64_t(q.shape(0)) * q.shape(1) * ceildiv(query_sequence_length, 32);
     if (query_head_dim == 512 && query_sequence_length >= 1024 &&
-        query_blocks >= 1024 && !(gen19 && has_arr_mask)) {
+        query_blocks >= 1024 && (!has_arr_mask || sdpa_nax_fused_taken(s))) {
       return false;
     }
   }

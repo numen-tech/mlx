@@ -351,12 +351,20 @@ constexpr int kQmvMmaVersion = 3;
 //    limit.
 //    MLX_SDPA_SPLIT=1: ml-explore/mlx#4723's sdpa_split kernels for a query of
 //    up to 8 tokens whose heads stack to 33 to 128 rows per KV head.
-//    Not switched, taken as upstream has them: the fused head-dim-256 rule at
-//    512 to 1,023 rows on NAX (ml-explore/mlx#4893; GPU generation 19 keeps
-//    the unfused path, numen-tech/gemma4-qat#1102) and the fp4 loader of
+//    Not switched, taken as upstream has them: the fp4 loader of
 //    ml-explore/mlx#4709. Not taken: the 8-vector affine qmv_wide tile of
 //    ml-explore/mlx#4728 (bitwise equal, slower at 8 rows).
-constexpr int kUpstreamRoutesVersion = 1;
+// 2: MLX_SDPA_NAX_FUSED=1: ml-explore/mlx#4893's two fused attention rules on
+//    NAX GPUs. Head dim 256 in half precision, with a causal or an array mask
+//    and batch x heads of at least 8, takes the d-split kernel from 512 query
+//    rows (was 1,024). Head dim 512 with an array mask, from 1,024 rows and
+//    1,024 query blocks (batch x heads x rows / 32), takes its fused kernel
+//    (was causal only). Off by default: the first changes a Gemma 4 E2B greedy
+//    output on the M5 iPad (numen-tech/gemma4-qat#2961). GPU generation 19
+//    (the iPhone 18 series) keeps today's routes with it on, until #1102 is
+//    explained. Read when the op is built (a compiled graph keeps the decision
+//    its trace made).
+constexpr int kUpstreamRoutesVersion = 2;
 
 // Bumped when the head-dim-512 prefill route (scaled_dot_product_attention.cpp
 // set_sdpa_d512_prefill) changes. A binding reads it to tell whether a core
