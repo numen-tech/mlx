@@ -59,6 +59,13 @@ class ResidencySets {
     return num_sets_.load(std::memory_order_acquire);
   }
 
+  // Testing only: how often the refresh thread's interval has elapsed. It stands
+  // still while nothing is wired.
+  size_t refresh_wakeups() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return refresh_wakeups_;
+  }
+
   // Testing only: sets the per-set cap for subsequent inserts, bypassing the
   // size floor so tests can reach the multi-set paths cheaply. 0 selects the
   // single-set layout.
@@ -123,6 +130,7 @@ class ResidencySets {
   mutable std::mutex mtx_;
   std::condition_variable refresh_cv_;
   bool stop_refresh_{false};
+  size_t refresh_wakeups_{0};
   std::thread refresh_thread_;
 };
 

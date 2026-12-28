@@ -1,6 +1,8 @@
 // Copyright © 2026 Apple Inc.
 
+#include <chrono>
 #include <cstdlib>
+#include <thread>
 #include <vector>
 
 #include <mach/vm_page_size.h>
@@ -381,4 +383,46 @@ TEST_CASE("test an ordinary no-copy array is wired once the limit covers it") {
     CHECK_EQ(residency().wired_size(), baseline + 16 * MB);
   }
   CHECK_EQ(residency().wired_size(), baseline);
+}
+
+TEST_CASE("test the refresh thread parks while nothing is wired") {
+  if (!residency().enabled()) {
+    return;
+  }
+  auto* device = metal::device(Device::gpu).mtl_device();
+  setenv("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "5", 1);
+  metal::ResidencySets sets(device);
+  unsetenv("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS");
+
+  // Waits for `count` more wake-ups. Bounded, so a thread that never runs fails
+  // the check instead of hanging the suite.
+  auto advances = [&](size_t count) {
+    const size_t target = sets.refresh_wakeups() + count;
+    for (int i = 0; i < 2000 && sets.refresh_wakeups() < target; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return sets.refresh_wakeups() >= target;
+  };
+  // Ten intervals are far more than a thread that still woke would need. One
+  // wake-up may already be due when the sets are emptied.
+  auto parked = [&](size_t allowed) {
+    const size_t before = sets.refresh_wakeups();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    return sets.refresh_wakeups() <= before + allowed;
+  };
+
+  auto buf = NS::TransferPtr(
+      device->newBuffer(4 * MB, MTL::ResourceStorageModeShared));
+  sets.insert(buf.get()); // tracked, but the wired limit is 0
+  CHECK(parked(0));
+
+  for (int cycle = 0; cycle < 2; ++cycle) {
+    sets.resize(64 * MB);
+    CHECK_GE(sets.wired_size(), 4 * MB);
+    CHECK(advances(2));
+    sets.resize(0);
+    CHECK_EQ(sets.wired_size(), 0);
+    CHECK(parked(1));
+  }
+  sets.erase(buf.get());
 }

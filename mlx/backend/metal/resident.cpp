@@ -49,10 +49,19 @@ ResidencySets::ResidencySets(MTL::Device* d) {
         interval > 0) {
       refresh_thread_ = std::thread([this, interval] {
         std::unique_lock<std::mutex> lock(mtx_);
-        while (!refresh_cv_.wait_for(
-            lock, std::chrono::milliseconds(interval), [this] {
-              return stop_refresh_;
-            })) {
+        while (true) {
+          // With nothing wired there is nothing to renew, so the thread sleeps
+          // until an allocation joins a set (add_to_set_locked) instead of
+          // waking up every interval.
+          refresh_cv_.wait(
+              lock, [this] { return stop_refresh_ || total_wired_ > 0; });
+          if (refresh_cv_.wait_for(
+                  lock, std::chrono::milliseconds(interval), [this] {
+                    return stop_refresh_;
+                  })) {
+            break;
+          }
+          ++refresh_wakeups_;
           auto pool = new_scoped_memory_pool();
           // macOS can drop residency after GPU idle despite a standing request.
           for (auto& s : sets_) {
@@ -148,6 +157,9 @@ uint32_t ResidencySets::add_to_set_locked(
   auto& s = sets_[idx];
   s.set->addAllocation(buf);
   s.size += at.bytes;
+  if (total_wired_ == 0) {
+    refresh_cv_.notify_one(); // the refresh thread parks while nothing is wired
+  }
   total_wired_ += at.bytes;
   at.set_id = idx;
   return idx;
