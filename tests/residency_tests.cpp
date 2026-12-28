@@ -456,5 +456,28 @@ TEST_CASE("test the refresh thread parks while nothing is wired") {
   sets.resize(0);
   CHECK_EQ(sets.wired_size(), 0);
   CHECK(parks());
+
+  // The total covers wired and unwired allocations alike.
+  const size_t first = sets.tracked_size();
+  auto buf2 = NS::TransferPtr(
+      device->newBuffer(8 * MB, MTL::ResourceStorageModeShared));
+  sets.insert(buf2.get());
+  const size_t both = sets.tracked_size();
+  CHECK_GE(both, first + 8 * MB);
+  sets.resize(first); // room for one of them at most
+  CHECK_EQ(sets.tracked_size(), both);
   sets.erase(buf.get());
+  CHECK_EQ(sets.tracked_size(), both - first);
+  sets.erase(buf2.get());
+  CHECK_EQ(sets.tracked_size(), 0);
+  CHECK_EQ(sets.wired_size(), 0);
+
+  // With an interval of an hour, only the renewal on leaving the park counts.
+  setenv(key, "3600000", 1);
+  metal::ResidencySets slow(device);
+  CHECK(eventually([&] { return slow.refresh_parked(); }));
+  slow.resize(16 * MB);
+  slow.insert(buf.get());
+  CHECK(eventually([&] { return slow.refreshes() == 1; }));
+  slow.erase(buf.get());
 }
