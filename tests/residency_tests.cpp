@@ -1,6 +1,9 @@
 // Copyright © 2026 Apple Inc.
 
+#include <chrono>
 #include <cstdlib>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include <mach/vm_page_size.h>
@@ -381,4 +384,100 @@ TEST_CASE("test an ordinary no-copy array is wired once the limit covers it") {
     CHECK_EQ(residency().wired_size(), baseline + 16 * MB);
   }
   CHECK_EQ(residency().wired_size(), baseline);
+}
+
+TEST_CASE("test the refresh thread parks while nothing is wired") {
+  if (!residency().enabled()) {
+    return;
+  }
+  constexpr const char* key = "MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS";
+  struct EnvGuard {
+    const char* key;
+    std::string old;
+    bool had;
+    explicit EnvGuard(const char* k) : key(k), had(std::getenv(k) != nullptr) {
+      if (had) {
+        old = std::getenv(k);
+      }
+    }
+    ~EnvGuard() {
+      if (had) {
+        setenv(key, old.c_str(), 1);
+      } else {
+        unsetenv(key);
+      }
+    }
+  } env_guard(key);
+  setenv(key, "5", 1);
+
+  auto* device = metal::device(Device::gpu).mtl_device();
+  metal::ResidencySets sets(device);
+
+  // Bounded, so a thread that never gets there fails the check instead of
+  // hanging the suite.
+  auto eventually = [](auto&& condition) {
+    for (int i = 0; i < 2000 && !condition(); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return condition();
+  };
+  auto parks = [&] {
+    if (!eventually([&] { return sets.refresh_parked(); })) {
+      return false;
+    }
+    const size_t before = sets.refreshes();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    return sets.refresh_parked() && sets.refreshes() == before;
+  };
+  auto renews = [&] {
+    const size_t target = sets.refreshes() + 2;
+    return eventually([&] { return sets.refreshes() >= target; });
+  };
+
+  auto buf = NS::TransferPtr(
+      device->newBuffer(4 * MB, MTL::ResourceStorageModeShared));
+  sets.insert(buf.get()); // tracked, but the wired limit is 0
+  CHECK_EQ(sets.wired_size(), 0);
+  CHECK_GE(sets.tracked_size(), 4 * MB);
+  CHECK(parks());
+
+  sets.resize(sets.tracked_size()); // covers all of it
+  CHECK_GE(sets.wired_size(), 4 * MB);
+  CHECK(renews());
+
+  // Empty under a raised limit, and filled again.
+  sets.erase(buf.get());
+  CHECK_EQ(sets.wired_size(), 0);
+  CHECK_EQ(sets.tracked_size(), 0);
+  CHECK(parks());
+  sets.insert(buf.get());
+  CHECK(renews());
+
+  sets.resize(0);
+  CHECK_EQ(sets.wired_size(), 0);
+  CHECK(parks());
+
+  // The total covers wired and unwired allocations alike.
+  const size_t first = sets.tracked_size();
+  auto buf2 = NS::TransferPtr(
+      device->newBuffer(8 * MB, MTL::ResourceStorageModeShared));
+  sets.insert(buf2.get());
+  const size_t both = sets.tracked_size();
+  CHECK_GE(both, first + 8 * MB);
+  sets.resize(first); // room for one of them at most
+  CHECK_EQ(sets.tracked_size(), both);
+  sets.erase(buf.get());
+  CHECK_EQ(sets.tracked_size(), both - first);
+  sets.erase(buf2.get());
+  CHECK_EQ(sets.tracked_size(), 0);
+  CHECK_EQ(sets.wired_size(), 0);
+
+  // With an interval of an hour, only the renewal on leaving the park counts.
+  setenv(key, "3600000", 1);
+  metal::ResidencySets slow(device);
+  CHECK(eventually([&] { return slow.refresh_parked(); }));
+  slow.resize(16 * MB);
+  slow.insert(buf.get());
+  CHECK(eventually([&] { return slow.refreshes() == 1; }));
+  slow.erase(buf.get());
 }

@@ -55,8 +55,25 @@ class ResidencySets {
     std::lock_guard<std::mutex> lk(mtx_);
     return total_wired_;
   }
+  // Total bytes of every tracked allocation, wired or not: the wired limit that
+  // covers them all.
+  size_t tracked_size() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return total_tracked_;
+  }
   size_t num_sets() const {
     return num_sets_.load(std::memory_order_acquire);
+  }
+
+  // Testing only: how often the refresh thread has renewed residency, and
+  // whether it sleeps because nothing is wired.
+  size_t refreshes() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return refreshes_;
+  }
+  bool refresh_parked() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return refresh_parked_;
   }
 
   // Testing only: sets the per-set cap for subsequent inserts, bypassing the
@@ -111,6 +128,7 @@ class ResidencySets {
   size_t max_bytes_per_set_{0};
   size_t capacity_{0};
   size_t total_wired_{0};
+  size_t total_tracked_{0};
 
   // Sets indexed by id. Append-only, so ids stay valid and dense.
   std::vector<Set> sets_;
@@ -123,6 +141,8 @@ class ResidencySets {
   mutable std::mutex mtx_;
   std::condition_variable refresh_cv_;
   bool stop_refresh_{false};
+  bool refresh_parked_{false};
+  size_t refreshes_{0};
   std::thread refresh_thread_;
 };
 
