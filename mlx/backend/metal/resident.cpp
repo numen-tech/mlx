@@ -50,18 +50,25 @@ ResidencySets::ResidencySets(MTL::Device* d) {
       refresh_thread_ = std::thread([this, interval] {
         std::unique_lock<std::mutex> lock(mtx_);
         while (true) {
-          // With nothing wired there is nothing to renew, so the thread sleeps
-          // until an allocation joins a set (add_to_set_locked) instead of
-          // waking up every interval.
-          refresh_cv_.wait(
-              lock, [this] { return stop_refresh_ || total_wired_ > 0; });
-          if (refresh_cv_.wait_for(
-                  lock, std::chrono::milliseconds(interval), [this] {
-                    return stop_refresh_;
-                  })) {
+          if (total_wired_ == 0) {
+            // Nothing to renew: sleep until an allocation joins a set
+            // (add_to_set_locked) instead of waking up every interval, then
+            // renew at once. The last GPU work may already be a while ago.
+            refresh_parked_ = true;
+            refresh_cv_.wait(
+                lock, [this] { return stop_refresh_ || total_wired_ > 0; });
+            refresh_parked_ = false;
+            if (stop_refresh_) {
+              break;
+            }
+          } else if (refresh_cv_.wait_for(
+                         lock, std::chrono::milliseconds(interval), [this] {
+                           return stop_refresh_;
+                         })) {
             break;
+          } else if (total_wired_ == 0) {
+            continue; // emptied during the interval
           }
-          ++refresh_wakeups_;
           auto pool = new_scoped_memory_pool();
           // macOS can drop residency after GPU idle despite a standing request.
           for (auto& s : sets_) {
@@ -69,6 +76,7 @@ ResidencySets::ResidencySets(MTL::Device* d) {
               s.set->requestResidency();
             }
           }
+          ++refreshes_;
         }
       });
     }
@@ -188,6 +196,7 @@ void ResidencySets::insert(MTL::Allocation* buf) {
     assert(false && "allocation is already tracked");
     return;
   }
+  total_tracked_ += bytes;
   // Stay within the wired limit. The excess is tracked but left out of any
   // set, and is added to one by resize() if the limit is raised later.
   if (total_wired_ + bytes > capacity_) {
@@ -212,6 +221,7 @@ void ResidencySets::erase(MTL::Allocation* buf) {
     remove_from_set_locked(buf, it->second);
     sets_[idx].set->commit();
   }
+  total_tracked_ -= it->second.bytes;
   buf_to_set_.erase(it);
 }
 

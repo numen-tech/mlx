@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -389,40 +390,71 @@ TEST_CASE("test the refresh thread parks while nothing is wired") {
   if (!residency().enabled()) {
     return;
   }
-  auto* device = metal::device(Device::gpu).mtl_device();
-  setenv("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", "5", 1);
-  metal::ResidencySets sets(device);
-  unsetenv("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS");
+  constexpr const char* key = "MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS";
+  struct EnvGuard {
+    const char* key;
+    std::string old;
+    bool had;
+    explicit EnvGuard(const char* k) : key(k), had(std::getenv(k) != nullptr) {
+      if (had) {
+        old = std::getenv(k);
+      }
+    }
+    ~EnvGuard() {
+      if (had) {
+        setenv(key, old.c_str(), 1);
+      } else {
+        unsetenv(key);
+      }
+    }
+  } env_guard(key);
+  setenv(key, "5", 1);
 
-  // Waits for `count` more wake-ups. Bounded, so a thread that never runs fails
-  // the check instead of hanging the suite.
-  auto advances = [&](size_t count) {
-    const size_t target = sets.refresh_wakeups() + count;
-    for (int i = 0; i < 2000 && sets.refresh_wakeups() < target; ++i) {
+  auto* device = metal::device(Device::gpu).mtl_device();
+  metal::ResidencySets sets(device);
+
+  // Bounded, so a thread that never gets there fails the check instead of
+  // hanging the suite.
+  auto eventually = [](auto&& condition) {
+    for (int i = 0; i < 2000 && !condition(); ++i) {
       std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    return sets.refresh_wakeups() >= target;
+    return condition();
   };
-  // Ten intervals are far more than a thread that still woke would need. One
-  // wake-up may already be due when the sets are emptied.
-  auto parked = [&](size_t allowed) {
-    const size_t before = sets.refresh_wakeups();
+  auto parks = [&] {
+    if (!eventually([&] { return sets.refresh_parked(); })) {
+      return false;
+    }
+    const size_t before = sets.refreshes();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    return sets.refresh_wakeups() <= before + allowed;
+    return sets.refresh_parked() && sets.refreshes() == before;
+  };
+  auto renews = [&] {
+    const size_t target = sets.refreshes() + 2;
+    return eventually([&] { return sets.refreshes() >= target; });
   };
 
   auto buf = NS::TransferPtr(
       device->newBuffer(4 * MB, MTL::ResourceStorageModeShared));
   sets.insert(buf.get()); // tracked, but the wired limit is 0
-  CHECK(parked(0));
+  CHECK_EQ(sets.wired_size(), 0);
+  CHECK_GE(sets.tracked_size(), 4 * MB);
+  CHECK(parks());
 
-  for (int cycle = 0; cycle < 2; ++cycle) {
-    sets.resize(64 * MB);
-    CHECK_GE(sets.wired_size(), 4 * MB);
-    CHECK(advances(2));
-    sets.resize(0);
-    CHECK_EQ(sets.wired_size(), 0);
-    CHECK(parked(1));
-  }
+  sets.resize(sets.tracked_size()); // covers all of it
+  CHECK_GE(sets.wired_size(), 4 * MB);
+  CHECK(renews());
+
+  // Empty under a raised limit, and filled again.
+  sets.erase(buf.get());
+  CHECK_EQ(sets.wired_size(), 0);
+  CHECK_EQ(sets.tracked_size(), 0);
+  CHECK(parks());
+  sets.insert(buf.get());
+  CHECK(renews());
+
+  sets.resize(0);
+  CHECK_EQ(sets.wired_size(), 0);
+  CHECK(parks());
   sets.erase(buf.get());
 }
